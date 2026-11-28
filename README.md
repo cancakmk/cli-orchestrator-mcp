@@ -58,41 +58,55 @@ Call `worker_list_providers` to auto-detect which CLIs are installed on your mac
 
 ## Benchmarks: Direct CLI vs `cli-orchestrator-mcp`
 
-Measured live using `npm run bench` ([`benchmarks/run.mjs`](benchmarks/run.mjs) • raw data in [`benchmarks/latest-results.json`](benchmarks/latest-results.json)).
+Measured live on `v3.1.1` using `npm run bench` ([`benchmarks/run.mjs`](benchmarks/run.mjs) • full raw JSON in [`benchmarks/latest-results.json`](benchmarks/latest-results.json)).
 
 ### Test Environment
-- **Platform:** Windows 11 (`win32 x64`) • **Node.js:** `v24.19.0`
-- **Auto-Detected on Machine:** `opencode` (`v2.4.1`), `antigravity` (`agy 1.4.12`), `claude-code` (`2.1.110`), `gemini-cli` (`0.46.0`)
+- **Platform:** Windows 11 (`win32 x64`) • **Node.js:** `v24.19.0` • **Max Concurrency:** `6`
+- **Auto-Detected CLIs (4 of 7):** `opencode` (`v2.4.1`), `antigravity` (`agy 1.4.12`), `claude-code` (`2.1.110`), `gemini-cli` (`0.46.0`)
 - **Live-Authenticated Providers Benchmarked:** `opencode` (`opencode-go/deepseek-v4.1-flash`) + `antigravity` (`agy`)
 
 ### 1. Parallel Fan-Out & Lead Blocking (Same-Provider & Cross-IDE)
 
-| Benchmark Scenario | Direct CLI (Cold / Seq) | Direct CLI (Warm / Seq) | `cli-orchestrator-mcp` (Async Parallel) | Lead Blocking (Dispatch) | Measured Speedup |
+| Benchmark Scenario | Direct CLI (Cold / Seq) | Direct CLI (Warm / Seq) | `cli-orchestrator-mcp` (Parallel) | Lead Blocking (Dispatch) | Measured Speedup |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **OpenCode: 3-Task Fan-Out** | 12,063 ms | 5,762 ms | **2,013 ms** | **135 ms** | **5.99×** vs cold / **2.86×** vs warm seq |
-| **Cross-IDE: 2× OpenCode + 1× Antigravity** | — | 27,975 ms | **9,558 ms** | **25 ms** | **2.93× faster** (**1,119×** less Lead blocking) |
+| **OpenCode: 3-Task Fan-Out** (`worker_wait_tasks`) | 10,398 ms | 3,997 ms | **2,671 ms** | **20 ms** | **3.89×** vs cold / **1.50×** vs warm seq |
+| **Cross-IDE: 2× OpenCode + 1× Antigravity** | — | 48,105 ms | **15,383 ms** | **23 ms** | **3.13× faster** (**2,091×** less Lead blocking) |
 
 ```text
 Cross-IDE (2x OpenCode + 1x Antigravity):
-  Direct CLIs (sequential)       ████████████████████████████████████████  27,975 ms
-  MCP Parallel (all 3 at once)   ██████████████                             9,558 ms  (2.93x faster)
-  └─ OpenCode Worker #1          ██                                         1,175 ms
-  └─ OpenCode Worker #2          ██                                         1,319 ms
-  └─ Antigravity Worker #3       ██████████████                             9,532 ms
-  Lead dispatch blocking time    ▏                                             25 ms  (non-blocking)
+  Direct CLIs (sequential)       ████████████████████████████████████████  48,105 ms
+  MCP Parallel (all 3 at once)   █████████████                             15,383 ms  (3.13x faster)
+  ├─ OpenCode Worker #1          ██                                         2,193 ms
+  ├─ OpenCode Worker #2          ██                                         2,253 ms
+  └─ Antigravity Worker #3       █████████████                             15,370 ms
+  Lead dispatch blocking time    ▏                                             23 ms  (non-blocking)
 ```
 
-### 2. Single-Task & Multi-Turn Session Continuation
+### 2. Live Multi-Stage DAG Workflow (`worker_run_workflow`)
+
+| Pipeline | Structure | MCP Calls Used | Total Wall-Clock | Status |
+| :--- | :--- | :---: | :---: | :---: |
+| **`live-benchmark-dag`** | `api` + `ui` (parallel) → `merge_check` (`depends_on`, `{{output}}`) | **1 call** | **10,993 ms** | `completed` |
+
+### 3. Single-Task & Multi-Turn Session Continuation (`session_id`)
 
 | Provider | Single Task (Direct CLI) | Single Task (MCP) | Session Turn 1 | Session Turn 2 (`session_id`) | Turn 2 Prompt Cache Hit |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **OpenCode** (`deepseek-v4.1-flash`) | 3,547 ms (cold) / 1,409 ms (warm) | 2,291 ms | 1,772 ms | **1,208 ms** | **7,552 cached** vs 148 new (**98.1% hit**) |
-| **Antigravity** (`agy` default model) | 33,145 ms | 13,073 ms | 9,120 ms | **6,745 ms** | **10,048 cached** tokens |
+| **OpenCode** (`deepseek-v4.1-flash`) | 4,346 ms (cold) / 3,348 ms (warm) | **1,545 ms** | 1,718 ms | **1,787 ms** (`51`) | **7,552 cached** vs 136 new (**98.2% hit**) |
+| **Antigravity** (`agy`) | 8,210 ms | 13,584 ms | 8,712 ms | **5,600 ms** (`48`) | **18,966 cached** vs 4,505 new (**80.8% hit**) |
 
-### Key Takeaways
-1. **Cross-IDE parallelism hides slow workers:** In the `2× OpenCode + 1× Antigravity` test, both OpenCode workers completed in `~1.2s` *while* Antigravity was still reasoning (`9.5s`), reducing total wall-clock time from `27.98s` to `9.56s` (**2.93× faster**) while blocking the Lead for only **25 ms**.
-2. **Same-provider scaling is nearly 6× faster than cold CLI:** `12,063 ms` (`--standalone` sequential) drops to `2,013 ms` via warm-service async MCP (**5.99×**).
-3. **Stateful revisions stay fast across providers:** Both OpenCode (`--session`) and Antigravity (`--conversation`) preserved context accurately (`17 × 3 = 51`, `12 × 4 = 48`) with massive prompt-cache reuse (`98.1%` on OpenCode).
+### 4. MCP Engine Overhead & End-of-Run `worker_stats` Telemetry
+
+| Metric / Provider | Value | Notes |
+| :--- | :---: | :--- |
+| **`worker_list_providers` (cold → cached)** | **19 ms → 1 ms** | 60s provider discovery cache |
+| **3-task async dispatch overhead** | **20 – 23 ms** | ~7 ms per worker spawn |
+| **`worker_stats` — OpenCode (11 tasks)** | **100% success**, avg **2,526 ms** | `38,960` input / `44,928` cache-read tokens |
+| **`worker_stats` — Antigravity (4 tasks)** | **100% success**, avg **10,816 ms** | `28,532` input / `27,890` cache-read tokens |
+
+> **Methodology & Transparency:**
+> - These benchmarks measure **orchestration overhead, parallel fan-out speedup, non-blocking Lead dispatch, and session prompt-cache reuse** — not model reasoning quality.
+> - Single-turn variance (e.g., Antigravity ranging from `5.6s` to `15.4s`) reflects live upstream model thinking/network latency rather than MCP overhead.
 
 ### Reproduce on Your Machine
 

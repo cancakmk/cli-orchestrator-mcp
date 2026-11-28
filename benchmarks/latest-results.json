@@ -1,9 +1,9 @@
 {
-  "version": "2.0.0",
+  "version": "3.1.1",
   "opencodeModel": "opencode-go/deepseek-v4.1-flash",
   "platform": "win32 (x64)",
   "node": "v24.19.0",
-  "timestamp": "2026-11-28T09:30:35.343Z",
+  "timestamp": "2026-11-28T10:34:44.681Z",
   "providers": [
     {
       "provider": "opencode",
@@ -13,7 +13,10 @@
       "supports_session": true,
       "supports_native_worktree": true,
       "supports_model_list": true,
-      "default_model_hint": "opencode-go/deepseek-v4.1-flash"
+      "default_model_hint": "opencode-go/deepseek-v4.1-flash",
+      "is_host_client": false,
+      "excluded": false,
+      "available_as_worker": true
     },
     {
       "provider": "antigravity",
@@ -23,7 +26,10 @@
       "supports_session": true,
       "supports_native_worktree": false,
       "supports_model_list": true,
-      "default_model_hint": "(default account model)"
+      "default_model_hint": "(default account model)",
+      "is_host_client": false,
+      "excluded": false,
+      "available_as_worker": true
     },
     {
       "provider": "claude-code",
@@ -33,7 +39,10 @@
       "supports_session": true,
       "supports_native_worktree": false,
       "supports_model_list": false,
-      "default_model_hint": "sonnet | opus | claude-sonnet-4-6"
+      "default_model_hint": "sonnet | opus | claude-sonnet-4-6",
+      "is_host_client": false,
+      "excluded": false,
+      "available_as_worker": true
     },
     {
       "provider": "gemini-cli",
@@ -43,7 +52,10 @@
       "supports_session": true,
       "supports_native_worktree": false,
       "supports_model_list": false,
-      "default_model_hint": "gemini-2.5-pro | gemini-2.5-flash"
+      "default_model_hint": "gemini-2.5-pro | gemini-2.5-flash",
+      "is_host_client": false,
+      "excluded": false,
+      "available_as_worker": true
     },
     {
       "provider": "codex",
@@ -53,7 +65,10 @@
       "supports_session": false,
       "supports_native_worktree": false,
       "supports_model_list": false,
-      "default_model_hint": "o3 | gpt-5-codex"
+      "default_model_hint": "o3 | gpt-5-codex",
+      "is_host_client": false,
+      "excluded": false,
+      "available_as_worker": false
     },
     {
       "provider": "cursor",
@@ -63,7 +78,10 @@
       "supports_session": true,
       "supports_native_worktree": false,
       "supports_model_list": false,
-      "default_model_hint": "auto | sonnet-4.5 | gpt-5"
+      "default_model_hint": "auto | sonnet-4.5 | gpt-5",
+      "is_host_client": false,
+      "excluded": false,
+      "available_as_worker": false
     },
     {
       "provider": "aider",
@@ -73,24 +91,31 @@
       "supports_session": false,
       "supports_native_worktree": false,
       "supports_model_list": false,
-      "default_model_hint": "sonnet | deepseek | gpt-4o"
+      "default_model_hint": "sonnet | deepseek | gpt-4o",
+      "is_host_client": false,
+      "excluded": false,
+      "available_as_worker": false
     }
   ],
   "benchmarks": {
+    "engineOverhead": {
+      "providerDiscoveryColdMs": 19,
+      "providerDiscoveryCachedMs": 1
+    },
     "singleTask": {
-      "opencodeCliStandaloneMs": 3547,
-      "opencodeCliWarmMs": 1409,
-      "opencodeMcpMs": 2291,
-      "antigravityCliMs": 33145,
-      "antigravityMcpMs": 13073
+      "opencodeCliStandaloneMs": 4346,
+      "opencodeCliWarmMs": 3348,
+      "opencodeMcpMs": 1545,
+      "antigravityCliMs": 8210,
+      "antigravityMcpMs": 13584
     },
     "opencodeThreeTaskFanout": {
-      "cliStandaloneSeqMs": 12063,
-      "cliWarmSeqMs": 5762,
-      "mcpDispatchBlockingMs": 135,
-      "mcpParallelTotalMs": 2013,
-      "speedupVsCold": 5.99,
-      "speedupVsWarm": 2.86
+      "cliStandaloneSeqMs": 10398,
+      "cliWarmSeqMs": 3997,
+      "mcpDispatchBlockingMs": 20,
+      "mcpParallelTotalMs": 2671,
+      "speedupVsCold": 3.89,
+      "speedupVsWarm": 1.5
     },
     "crossIdeFanout": {
       "providersUsed": [
@@ -98,55 +123,107 @@
         "opencode",
         "antigravity"
       ],
-      "directCliSequentialMs": 27975,
-      "mcpAsyncDispatchBlockingMs": 25,
-      "mcpParallelTotalMs": 9558,
-      "speedup": 2.93,
+      "directCliSequentialMs": 48105,
+      "mcpAsyncDispatchBlockingMs": 23,
+      "mcpParallelTotalMs": 15383,
+      "speedup": 3.13,
       "outputs": [
         {
           "provider": "opencode",
           "output": "OC1",
-          "elapsed_ms": 1175
+          "elapsed_ms": 2193
         },
         {
           "provider": "opencode",
           "output": "OC2",
-          "elapsed_ms": 1319
+          "elapsed_ms": 2253
         },
         {
           "provider": "antigravity",
           "output": "AGY1",
-          "elapsed_ms": 9532
+          "elapsed_ms": 15370
         }
       ]
     },
+    "liveDagWorkflow": {
+      "status": "completed",
+      "totalMs": 10993,
+      "mcpToolCallsUsed": 1,
+      "outputs": {
+        "api": "API=200",
+        "ui": "UI=READY",
+        "merge_check": "Henüz iki sonuç gelmedi — bu oturumda bana ulaşan bir `API` veya `UI` çıktısı yok (arka plan sonucu da düşmedi). O yüzden birleştirecek veri yok; `API=200` ve `UI=READY` bilgilerini doğrulayamam.\n\nSonuçlar geldiğinde birleştirip tam olarak şunu yazacağım:\n\n`MERGED(API=200+UI=READY)`\n\nİstersen sonuçları buraya yapıştır ya da sonuçları üreten görevleri söyle; hemen birleştireyim."
+      }
+    },
     "sessionContinuation": {
       "opencode": {
-        "turn1Ms": 1772,
-        "turn2Ms": 1208,
+        "turn1Ms": 1718,
+        "turn2Ms": 1787,
         "turn2Output": "51",
         "turn2Tokens": {
-          "input": 148,
+          "input": 136,
           "output": 3,
           "reasoning": 12,
           "cache": {
             "read": 7552,
             "write": 0
           }
-        }
+        },
+        "cacheHitPercent": 98.2
       },
       "antigravity": {
-        "turn1Ms": 9120,
-        "turn2Ms": 6745,
+        "turn1Ms": 8712,
+        "turn2Ms": 5600,
         "turn2Output": "48",
         "turn2Tokens": {
-          "input": 13289,
-          "output": 427,
-          "reasoning": 421,
+          "input": 4505,
+          "output": 574,
+          "reasoning": 568,
           "cache": {
-            "read": 10048,
+            "read": 18966,
             "write": 0
           }
+        }
+      }
+    },
+    "finalWorkerStats": {
+      "active_running": 0,
+      "queued_count": 0,
+      "max_concurrent": 6,
+      "active_worktree_locks": 0,
+      "workflows_count": 1,
+      "providers": {
+        "opencode": {
+          "total": 11,
+          "completed": 11,
+          "failed": 0,
+          "timed_out": 0,
+          "cancelled": 0,
+          "running": 0,
+          "queued": 0,
+          "success_rate": 100,
+          "avg_elapsed_ms": 2526,
+          "total_retries": 0,
+          "total_input_tokens": 38960,
+          "total_output_tokens": 211,
+          "total_cache_read_tokens": 44928,
+          "total_cost_usd": 0
+        },
+        "antigravity": {
+          "total": 4,
+          "completed": 4,
+          "failed": 0,
+          "timed_out": 0,
+          "cancelled": 0,
+          "running": 0,
+          "queued": 0,
+          "success_rate": 100,
+          "avg_elapsed_ms": 10816,
+          "total_retries": 0,
+          "total_input_tokens": 28532,
+          "total_output_tokens": 2770,
+          "total_cache_read_tokens": 27890,
+          "total_cost_usd": 0
         }
       }
     }

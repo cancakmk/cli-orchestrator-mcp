@@ -1,20 +1,16 @@
 #!/usr/bin/env node
 /**
- * Universal Multi-CLI Benchmark Suite:
- * Direct CLI vs opencode-workers-mcp (v2.0.0) across multiple local AI CLIs
+ * Universal Multi-CLI Orchestration Benchmark Suite (v3.1)
+ * Direct CLI vs cli-orchestrator-mcp across multiple local AI CLIs
  *
  * Benchmarks:
- *   1. Provider Auto-Discovery (all 7 adapters)
- *   2. Single-Task Latency:
- *      - OpenCode CLI (--standalone cold vs warm service vs MCP async)
- *      - Antigravity CLI (agy direct CLI vs MCP async) [if installed & auth]
- *   3. Same-Provider 3-Task Fan-Out (OpenCode):
- *      - Sequential CLI (--standalone) vs Sequential CLI (warm) vs Async MCP Parallel
- *   4. Cross-IDE Multi-Provider Parallel Fan-Out (OpenCode + Antigravity simultaneously!):
- *      - Sequential Direct CLIs (2x OpenCode + 1x Antigravity)
- *      - Async MCP Parallel Fan-Out (2x OpenCode + 1x Antigravity in one wave)
- *   5. Multi-Turn Session Continuation (OpenCode + Antigravity):
- *      - Turn 1 vs Turn 2 latency & prompt cache hits
+ *   1. MCP Engine Micro-Benchmarks (provider discovery cold vs cached)
+ *   2. Single-Task Latency (OpenCode cold/warm/MCP + Antigravity CLI/MCP)
+ *   3. Same-Provider 3-Task Fan-Out + Single-Call worker_wait_tasks
+ *   4. Cross-IDE Multi-Provider Parallel Fan-Out (2x OpenCode + 1x Antigravity)
+ *   5. Live Multi-Stage DAG Workflow (worker_run_workflow with depends_on + {{node.output}})
+ *   6. Multi-Turn Session Continuation & Prompt Cache Hit Rate (OpenCode + Antigravity)
+ *   7. Final worker_stats Observability Snapshot
  */
 
 import { spawn } from "node:child_process";
@@ -52,7 +48,10 @@ function runDirect(command, args) {
 
 class McpClient {
   constructor() {
-    this.proc = spawn(process.execPath, [SERVER_PATH], { stdio: ["pipe", "pipe", "pipe"] });
+    this.proc = spawn(process.execPath, [SERVER_PATH], {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, CLI_ORCHESTRATOR_MAX_CONCURRENT: "6" },
+    });
     this.pending = new Map();
     this.nextId = 1;
     const rl = readline.createInterface({ input: this.proc.stdout });
@@ -93,7 +92,7 @@ class McpClient {
 }
 
 const results = {
-  version: "2.0.0",
+  version: "3.1.1",
   opencodeModel: OC_MODEL,
   platform: `${process.platform} (${process.arch})`,
   node: process.version,
@@ -108,18 +107,29 @@ try {
   await mcp.rpc("initialize", {
     protocolVersion: "2025-03-26",
     capabilities: {},
-    clientInfo: { name: "universal-bench", version: "2.0.0" },
+    clientInfo: { name: "benchmark-runner", version: "3.1.1" },
   });
 
-  // 1. Provider discovery (redact local home path before saving)
-  const provRes = await mcp.call("worker_list_providers");
+  // 0. Micro-benchmark: provider discovery cold vs cached
+  const tProvCold = Date.now();
+  const provRes = await mcp.call("worker_list_providers", { refresh: true });
+  const provColdMs = Date.now() - tProvCold;
+  const tProvWarm = Date.now();
+  await mcp.call("worker_list_providers");
+  const provCachedMs = Date.now() - tProvWarm;
+
   const home = os.homedir();
   results.providers = provRes.providers.map((p) => ({
     ...p,
     binary: p.binary ? p.binary.replace(home, "~") : null,
   }));
+  results.benchmarks.engineOverhead = {
+    providerDiscoveryColdMs: provColdMs,
+    providerDiscoveryCachedMs: provCachedMs,
+  };
+
   const installedIds = new Set(provRes.providers.filter((p) => p.installed).map((p) => p.provider));
-  console.log("Installed CLIs:", [...installedIds].join(", "));
+  console.log(`Installed CLIs: ${[...installedIds].join(", ")} (discovery: ${provColdMs}ms cold -> ${provCachedMs}ms cached)`);
 
   const ocAdapter = getAdapter("opencode");
   const agyAdapter = getAdapter("antigravity");
@@ -128,13 +138,13 @@ try {
 
   await mcp.call("worker_service_status", { provider: "opencode", ensure_running: true });
 
-  // 2. Single-task latency (OpenCode + Antigravity)
-  console.log("\n[1/4] Single-task latency...");
+  // 1. Single-task latency
+  console.log("\n[1/5] Single-task latency...");
   const ocCold = await runDirect(ocBin, ["--standalone", "run", "--archived", "--format", "json", "-m", OC_MODEL, "Sadece 'OK1' yaz."]);
   const ocWarmCli = await runDirect(ocBin, ["run", "--archived", "--format", "json", "-m", OC_MODEL, "Sadece 'OK2' yaz."]);
 
   const tOcMcp = Date.now();
-  const ocMcp = await mcp.call("worker_start_task", {
+  await mcp.call("worker_start_task", {
     provider: "opencode",
     model: OC_MODEL,
     prompt: "Sadece 'OK3' yaz.",
@@ -171,13 +181,10 @@ try {
     }
   }
 
-  // 3. Same-provider 3-task fan-out (OpenCode)
-  console.log("\n[2/4] 3-task fan-out (OpenCode)...");
-  const prompts3 = [
-    "Sadece 'A:10' yaz.",
-    "Sadece 'B:20' yaz.",
-    "Sadece 'C:30' yaz.",
-  ];
+  // 2. Same-provider 3-task fan-out + single-call worker_wait_tasks
+  console.log("\n[2/5] 3-task fan-out (OpenCode + worker_wait_tasks)...");
+  const prompts3 = ["Sadece 'A:10' yaz.", "Sadece 'B:20' yaz.", "Sadece 'C:30' yaz."];
+
   const tSeqCold = Date.now();
   for (const p of prompts3) {
     await runDirect(ocBin, ["--standalone", "run", "--archived", "--format", "json", "-m", OC_MODEL, p]);
@@ -196,7 +203,11 @@ try {
     s3.push(await mcp.call("worker_start_task", { provider: "opencode", model: OC_MODEL, prompt: p, wait_seconds: 0 }));
   }
   const mcp3DispatchMs = Date.now() - tMcp3;
-  await Promise.all(s3.map((s) => mcp.call("worker_get_task", { task_id: s.task_id, wait_seconds: 45 })));
+  await mcp.call("worker_wait_tasks", {
+    task_ids: s3.map((s) => s.task_id),
+    mode: "all",
+    wait_seconds: 45,
+  });
   const mcp3TotalMs = Date.now() - tMcp3;
 
   results.benchmarks.opencodeThreeTaskFanout = {
@@ -209,9 +220,9 @@ try {
   };
   console.log(`  Cold seq: ${seqColdMs}ms | Warm seq: ${seqWarmMs}ms | MCP dispatch: ${mcp3DispatchMs}ms | MCP parallel: ${mcp3TotalMs}ms`);
 
-  // 4. Cross-IDE Multi-Provider Parallel Fan-Out (2x OpenCode + 1x Antigravity)
+  // 3. Cross-IDE parallel fan-out (2x OpenCode + 1x Antigravity)
   if (agyWorks) {
-    console.log("\n[3/4] Cross-IDE parallel fan-out (2x OpenCode + 1x Antigravity)...");
+    console.log("\n[3/5] Cross-IDE parallel fan-out (2x OpenCode + 1x Antigravity)...");
     const tCrossSeq = Date.now();
     await runDirect(ocBin, ["run", "--archived", "--format", "json", "-m", OC_MODEL, "Sadece 'OC1' yaz."]);
     await runDirect(ocBin, ["run", "--archived", "--format", "json", "-m", OC_MODEL, "Sadece 'OC2' yaz."]);
@@ -224,11 +235,11 @@ try {
     const c3 = await mcp.call("worker_start_task", { provider: "antigravity", prompt: "Sadece 'AGY1' yaz.", wait_seconds: 0 });
     const crossDispatchMs = Date.now() - tCrossPar;
 
-    const crossDone = await Promise.all([
-      mcp.call("worker_get_task", { task_id: c1.task_id, wait_seconds: 45 }),
-      mcp.call("worker_get_task", { task_id: c2.task_id, wait_seconds: 45 }),
-      mcp.call("worker_get_task", { task_id: c3.task_id, wait_seconds: 45 }),
-    ]);
+    const crossWaited = await mcp.call("worker_wait_tasks", {
+      task_ids: [c1.task_id, c2.task_id, c3.task_id],
+      mode: "all",
+      wait_seconds: 45,
+    });
     const crossParMs = Date.now() - tCrossPar;
 
     results.benchmarks.crossIdeFanout = {
@@ -237,13 +248,44 @@ try {
       mcpAsyncDispatchBlockingMs: crossDispatchMs,
       mcpParallelTotalMs: crossParMs,
       speedup: Number((crossSeqMs / crossParMs).toFixed(2)),
-      outputs: crossDone.map((d) => ({ provider: d.provider, output: d.output.trim(), elapsed_ms: d.elapsed_ms })),
+      outputs: crossWaited.tasks.map((d) => ({ provider: d.provider, output: d.output.trim(), elapsed_ms: d.elapsed_ms })),
     };
     console.log(`  Cross-IDE seq: ${crossSeqMs}ms | MCP dispatch: ${crossDispatchMs}ms | MCP parallel: ${crossParMs}ms (${results.benchmarks.crossIdeFanout.speedup}x)`);
   }
 
+  // 4. Live Multi-Stage DAG Workflow (worker_run_workflow)
+  console.log("\n[4/5] Live 3-node DAG workflow (2 parallel -> 1 downstream with {{output}})...");
+  const tDag = Date.now();
+  const dagRes = await mcp.call("worker_run_workflow", {
+    name: "live-benchmark-dag",
+    wait_seconds: 60,
+    tasks: [
+      { id: "api", provider: "opencode", model: OC_MODEL, prompt: "Sadece 'API=200' yaz, baska hicbir sey yazma." },
+      { id: "ui", provider: "opencode", model: OC_MODEL, prompt: "Sadece 'UI=READY' yaz, baska hicbir sey yazma." },
+      {
+        id: "merge_check",
+        provider: "opencode",
+        model: OC_MODEL,
+        depends_on: ["api", "ui"],
+        prompt: "Gelen iki sonucu birlestirip sadece 'MERGED({{api.output}}+{{ui.output}})' yaz.",
+      },
+    ],
+  });
+  const dagMs = Date.now() - tDag;
+  results.benchmarks.liveDagWorkflow = {
+    status: dagRes.status,
+    totalMs: dagMs,
+    mcpToolCallsUsed: 1,
+    outputs: {
+      api: dagRes.nodes.api.output.trim(),
+      ui: dagRes.nodes.ui.output.trim(),
+      merge_check: dagRes.nodes.merge_check.output.trim(),
+    },
+  };
+  console.log(`  DAG (${dagRes.status}) in ${dagMs}ms (1 MCP call) -> ${dagRes.nodes.merge_check.output.trim()}`);
+
   // 5. Multi-turn session continuation (OpenCode + Antigravity)
-  console.log("\n[4/4] Multi-turn session continuation...");
+  console.log("\n[5/5] Multi-turn session continuation...");
   const tOc1 = Date.now();
   const ocT1 = await mcp.call("worker_start_task", {
     provider: "opencode",
@@ -263,15 +305,20 @@ try {
   });
   const ocT2Ms = Date.now() - tOc2;
 
+  const ocCacheHitPct = ocT2.tokens
+    ? Number(((ocT2.tokens.cache.read / Math.max(1, ocT2.tokens.cache.read + ocT2.tokens.input)) * 100).toFixed(1))
+    : null;
+
   results.benchmarks.sessionContinuation = {
     opencode: {
       turn1Ms: ocT1Ms,
       turn2Ms: ocT2Ms,
       turn2Output: ocT2.output.trim(),
       turn2Tokens: ocT2.tokens,
+      cacheHitPercent: ocCacheHitPct,
     },
   };
-  console.log(`  OpenCode session: T1 ${ocT1Ms}ms -> T2 ${ocT2Ms}ms (output: ${ocT2.output.trim()})`);
+  console.log(`  OpenCode session: T1 ${ocT1Ms}ms -> T2 ${ocT2Ms}ms (output: ${ocT2.output.trim()}, cache hit: ${ocCacheHitPct}%)`);
 
   if (agyWorks) {
     const tA1 = Date.now();
@@ -300,9 +347,12 @@ try {
     console.log(`  Antigravity session: T1 ${agyT1Ms}ms -> T2 ${agyT2Ms}ms (output: ${agyT2.output.trim()})`);
   }
 
+  // Final observability snapshot from worker_stats
+  results.benchmarks.finalWorkerStats = await mcp.call("worker_stats");
+
   const outPath = path.resolve(__dirname, "latest-results.json");
   fs.writeFileSync(outPath, JSON.stringify(results, null, 2), "utf8");
-  console.log(`\nSaved universal benchmark results to ${outPath}`);
+  console.log(`\nSaved v3.1 benchmark results to ${outPath}`);
 } finally {
   mcp.close();
 }
