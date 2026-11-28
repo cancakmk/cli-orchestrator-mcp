@@ -22,7 +22,7 @@ const ALIASES = {
 };
 
 export function getAdapter(providerName) {
-  const key = String(providerName || "opencode").trim().toLowerCase();
+  const key = String(providerName || "").trim().toLowerCase();
   const canonical = ALIASES[key] || key;
   const adapter = ADAPTERS[canonical];
   if (!adapter) {
@@ -33,8 +33,13 @@ export function getAdapter(providerName) {
   return adapter;
 }
 
-export function listProviders() {
-  return Object.values(ADAPTERS).map((a) => {
+let providersCache = { at: 0, list: null };
+
+export function listProviders(refresh = false) {
+  if (!refresh && providersCache.list && Date.now() - providersCache.at < 60_000) {
+    return providersCache.list;
+  }
+  const list = Object.values(ADAPTERS).map((a) => {
     const info = a.detect();
     return {
       provider: a.id,
@@ -47,4 +52,18 @@ export function listProviders() {
       default_model_hint: a.defaultModelHint,
     };
   });
+  providersCache = { at: Date.now(), list };
+  return list;
+}
+
+export function warmUpInstalledDaemons() {
+  for (const adapter of Object.values(ADAPTERS)) {
+    if (typeof adapter.beforeRun === "function") {
+      try {
+        if (adapter.detect().installed) {
+          void adapter.beforeRun().catch(() => {});
+        }
+      } catch {}
+    }
+  }
 }

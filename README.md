@@ -1,6 +1,6 @@
 # cli-orchestrator-mcp
 
-[![Version](https://img.shields.io/badge/Version-2.0.0-blue.svg)](package.json)
+[![Version](https://img.shields.io/badge/Version-2.1.0-blue.svg)](package.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D18-339933.svg)](https://nodejs.org/)
 [![Dependencies](https://img.shields.io/badge/Dependencies-0-brightgreen.svg)](#)
@@ -107,13 +107,22 @@ BENCH_MODEL=opencode/claude-fable-5-2 npm run bench
 
 | Tool | Description | Key Parameters |
 | :--- | :--- | :--- |
-| `worker_list_providers` | Auto-detects all 7 supported local AI CLIs and capabilities. | *(none)* |
+| `worker_list_providers` | Auto-detects all 7 supported local AI CLIs (60s cached, `<1 ms`). | `refresh?` |
 | `worker_service_status` | Checks/starts a provider's background daemon (if applicable). | `provider`, `ensure_running?` |
 | `worker_list_models` | Lists available models for a provider (`opencode`, `antigravity`). | `provider`, `filter?`, `refresh?` |
-| `worker_start_task` | Starts an async worker task on **any** provider; returns `task_id` immediately. | `provider`, `prompt`, `model?`, `cwd?`, `session_id?`, `worktree?`, `auto_approve?`, `wait_seconds?` |
-| `worker_get_task` | Gets status, output, `session_id`, tokens, and tool events. | `task_id`, `wait_seconds?` (0–60s) |
+| `worker_start_task` | Starts an async worker task on **any** provider; auto-links `node_modules`/`.venv`/`.env` in git worktrees. | `provider`, `prompt`, `model?`, `cwd?`, `session_id?`, `worktree?`, `link_deps?`, `auto_approve?`, `wait_seconds?`, `max_output_chars?` |
+| `worker_get_task` | Gets status, output, `session_id`, tokens, and tool events. | `task_id`, `wait_seconds?` (0–60s), `max_output_chars?` |
+| `worker_wait_tasks` | Waits for multiple parallel tasks in **one MCP call** (`mode: "all" \| "any"`). | `task_ids`, `mode?`, `wait_seconds?`, `max_output_chars?` |
 | `worker_list_tasks` | Lists all worker tasks in the current session. | `provider?`, `status?` |
 | `worker_cancel_task` | Cleanly terminates a running worker process tree. | `task_id` |
+| `worker_cleanup_worktree` | Safely removes a temporary git worktree, unlinks junctions, prunes metadata, and optionally deletes `worker/<name>` branch. | `worktree`, `cwd?`, `delete_branch?` |
+
+### Built-in Performance Optimizations (v2.1)
+- **Batch collection (`worker_wait_tasks`):** Collect N parallel workers in 1 round-trip (`mode: "all"` or `"any"`) instead of polling each task individually.
+- **Proactive daemon warm-up:** Automatically warms up installed background daemons on MCP `initialize` so the first task hits zero cold-start latency.
+- **Zero-reinstall worktrees (`link_deps: true`):** Automatically creates OS-native junctions/symlinks for `node_modules` & `.venv` and copies `.env`/`.env.local` into new worktrees.
+- **Non-blocking I/O & caching:** Async `fs.promises` task snapshots + 60s provider/model discovery caches keep the JSON-RPC loop unblocked.
+- **Lead context protection (`max_output_chars`):** Cap huge worker logs inline while returning `log_path` to inspect full output on demand.
 
 ### Example: Dispatching Two Different IDEs in Parallel
 

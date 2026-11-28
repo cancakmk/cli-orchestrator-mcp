@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * cli-orchestrator-mcp (v2.0.0 — Universal Multi-CLI Async Orchestrator)
+ * cli-orchestrator-mcp (v2.1.0 — Universal Multi-CLI Async Orchestrator)
  * Zero-dependency Node.js ESM MCP server (JSON-RPC 2.0 over stdio)
  *
  * Lets ANY MCP-compatible AI IDE act as Lead and orchestrate multiple
@@ -11,15 +11,16 @@
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
-import { getAdapter, listProviders } from "./adapters/index.mjs";
+import { getAdapter, listProviders, warmUpInstalledDaemons } from "./adapters/index.mjs";
 import { execCmd } from "./adapters/utils.mjs";
 
 const SERVER_INFO = {
   name: "cli-orchestrator-mcp",
-  version: "2.0.0",
+  version: "2.1.0",
 };
 
 function resolveTasksDir() {
@@ -41,19 +42,27 @@ function resolveTasksDir() {
 const TASKS_DIR = resolveTasksDir();
 const tasks = new Map();
 
-function persistTask(task) {
-  if (!TASKS_DIR) return;
-  try {
-    fs.writeFileSync(
-      path.join(TASKS_DIR, `${task.id}.json`),
-      JSON.stringify(formatTask(task, true), null, 2),
-      "utf8"
-    );
-  } catch {}
+function getTaskLogPath(taskId) {
+  return TASKS_DIR ? path.join(TASKS_DIR, `${taskId}.json`) : null;
 }
 
-function formatTask(task, includeRawErrors = false) {
+function persistTaskAsync(task) {
+  const logPath = getTaskLogPath(task.id);
+  if (!logPath) return;
+  const payload = JSON.stringify(formatTask(task, { includeRawErrors: true }), null, 2);
+  void fsp.writeFile(logPath, payload, "utf8").catch(() => {});
+}
+
+function formatTask(task, { includeRawErrors = false, maxOutputChars = 0 } = {}) {
   const now = Date.now();
+  const fullOutput = task.textParts.join("");
+  let output = fullOutput;
+  let truncated = false;
+  if (maxOutputChars > 0 && fullOutput.length > maxOutputChars) {
+    output = fullOutput.slice(0, maxOutputChars) + `\n... [truncated ${fullOutput.length - maxOutputChars} chars]`;
+    truncated = true;
+  }
+
   const result = {
     task_id: task.id,
     provider: task.provider,
@@ -66,8 +75,13 @@ function formatTask(task, includeRawErrors = false) {
     tokens: task.tokens,
     cost: task.cost,
     tool_events: task.toolEvents,
-    output: task.textParts.join(""),
+    output_length: fullOutput.length,
+    truncated,
+    output,
   };
+  if (truncated) {
+    result.log_path = getTaskLogPath(task.id);
+  }
   if (task.error) result.error = task.error;
   if (includeRawErrors && task.stderr) result.stderr = task.stderr;
   return result;
@@ -94,7 +108,74 @@ function waitForTask(task, waitSeconds) {
   });
 }
 
-async function ensureGitWorktree(baseCwd, worktreeName) {
+async function waitForTasks(params) {
+  const ids = Array.isArray(params.task_ids) ? params.task_ids.map((s) => String(s).trim()).filter(Boolean) : [];
+  if (ids.length === 0) throw new Error("'task_ids' must be a non-empty array.");
+
+  const targetTasks = ids.map((id) => {
+    const t = tasks.get(id);
+    if (!t) throw new Error(`Unknown task_id: ${id}`);
+    return t;
+  });
+
+  const mode = params.mode === "any" ? "any" : "all";
+  const waitSeconds = Math.max(0, Math.min(60, Number(params.wait_seconds ?? 25)));
+  const maxOutputChars = Math.max(0, Number(params.max_output_chars) || 0);
+
+  if (waitSeconds > 0) {
+    const running = targetTasks.filter((t) => t.status === "running");
+    if (running.length > 0) {
+      if (mode === "any") {
+        // Only wait if none have finished yet
+        const alreadyDone = targetTasks.some((t) => t.status !== "running");
+        if (!alreadyDone) {
+          await Promise.race(running.map((t) => waitForTask(t, waitSeconds)));
+        }
+      } else {
+        await Promise.all(running.map((t) => waitForTask(t, waitSeconds)));
+      }
+    }
+  }
+
+  return {
+    mode,
+    all_done: targetTasks.every((t) => t.status !== "running"),
+    tasks: targetTasks.map((t) => formatTask(t, { maxOutputChars })),
+  };
+}
+
+function linkWorktreeExtras(topLevel, wtPath, linkDeps = true) {
+  if (!linkDeps) return [];
+  const linked = [];
+
+  // Symlink/junction heavy dependency dirs so workers don't waste time re-installing
+  for (const dirName of ["node_modules", ".venv"]) {
+    const src = path.join(topLevel, dirName);
+    const dst = path.join(wtPath, dirName);
+    if (fs.existsSync(src) && !fs.existsSync(dst)) {
+      try {
+        fs.symlinkSync(src, dst, process.platform === "win32" ? "junction" : "dir");
+        linked.push(dirName);
+      } catch {}
+    }
+  }
+
+  // Copy local .env files if present and not tracked
+  for (const envFile of [".env", ".env.local"]) {
+    const src = path.join(topLevel, envFile);
+    const dst = path.join(wtPath, envFile);
+    if (fs.existsSync(src) && !fs.existsSync(dst)) {
+      try {
+        fs.copyFileSync(src, dst);
+        linked.push(envFile);
+      } catch {}
+    }
+  }
+
+  return linked;
+}
+
+async function ensureGitWorktree(baseCwd, worktreeName, { linkDeps = true } = {}) {
   const safeName = worktreeName.replace(/[^a-zA-Z0-9._-]/g, "-");
   const { stdout: topLevel } = await execCmd("git", ["rev-parse", "--show-toplevel"], {
     cwd: baseCwd,
@@ -103,6 +184,7 @@ async function ensureGitWorktree(baseCwd, worktreeName) {
   const wtRoot = path.join(path.dirname(topLevel), `.worktrees-${path.basename(topLevel)}`);
   const wtPath = path.join(wtRoot, safeName);
   if (fs.existsSync(wtPath)) {
+    linkWorktreeExtras(topLevel, wtPath, linkDeps);
     return wtPath;
   }
   fs.mkdirSync(wtRoot, { recursive: true });
@@ -118,7 +200,57 @@ async function ensureGitWorktree(baseCwd, worktreeName) {
       timeoutMs: 15000,
     });
   }
+  linkWorktreeExtras(topLevel, wtPath, linkDeps);
   return wtPath;
+}
+
+async function cleanupWorktree(params) {
+  const baseCwd = params.cwd ? path.resolve(String(params.cwd)) : process.cwd();
+  const worktreeName = String(params.worktree || "").trim();
+  if (!worktreeName) throw new Error("'worktree' is required.");
+
+  const safeName = worktreeName.replace(/[^a-zA-Z0-9._-]/g, "-");
+  const { stdout: topLevel } = await execCmd("git", ["rev-parse", "--show-toplevel"], {
+    cwd: baseCwd,
+    timeoutMs: 10000,
+  });
+  const wtRoot = path.join(path.dirname(topLevel), `.worktrees-${path.basename(topLevel)}`);
+  const wtPath = path.join(wtRoot, safeName);
+  const branchName = `worker/${safeName}`;
+
+  let removedWorktree = false;
+  if (fs.existsSync(wtPath)) {
+    // Unlink junction/symlinks first so git worktree remove doesn't choke on Windows
+    for (const dirName of ["node_modules", ".venv"]) {
+      const dst = path.join(wtPath, dirName);
+      try {
+        if (fs.lstatSync(dst).isSymbolicLink()) fs.unlinkSync(dst);
+      } catch {}
+    }
+    await execCmd("git", ["worktree", "remove", "--force", wtPath], {
+      cwd: topLevel,
+      timeoutMs: 15000,
+    });
+    removedWorktree = true;
+  }
+
+  await execCmd("git", ["worktree", "prune"], { cwd: topLevel, timeoutMs: 10000 });
+
+  let deletedBranch = false;
+  if (params.delete_branch === true) {
+    try {
+      await execCmd("git", ["branch", "-D", branchName], { cwd: topLevel, timeoutMs: 10000 });
+      deletedBranch = true;
+    } catch {}
+  }
+
+  return {
+    worktree: safeName,
+    path: wtPath,
+    removed_worktree: removedWorktree,
+    branch: branchName,
+    deleted_branch: deletedBranch,
+  };
 }
 
 async function startTask(params) {
@@ -147,7 +279,9 @@ async function startTask(params) {
     if (adapter.supportsNativeWorktree) {
       nativeWorktree = requestedWorktree;
     } else {
-      cwd = await ensureGitWorktree(cwd, requestedWorktree);
+      cwd = await ensureGitWorktree(cwd, requestedWorktree, {
+        linkDeps: params.link_deps !== false,
+      });
     }
   }
 
@@ -221,7 +355,7 @@ async function startTask(params) {
     task.status = status;
     task.finishedAt = Date.now();
     if (errMsg && !task.error) task.error = errMsg;
-    persistTask(task);
+    persistTaskAsync(task);
     for (const w of task.waiters) w();
     task.waiters.clear();
   };
@@ -233,7 +367,7 @@ async function startTask(params) {
   child.on("close", (code) => {
     if (task.status === "cancelled") {
       task.finishedAt = task.finishedAt || Date.now();
-      persistTask(task);
+      persistTaskAsync(task);
       for (const w of task.waiters) w();
       task.waiters.clear();
       return;
@@ -254,13 +388,13 @@ async function startTask(params) {
     }
   });
 
-  persistTask(task);
+  persistTaskAsync(task);
 
   if (params.wait_seconds) {
     await waitForTask(task, params.wait_seconds);
   }
 
-  return formatTask(task);
+  return formatTask(task, { maxOutputChars: Math.max(0, Number(params.max_output_chars) || 0) });
 }
 
 async function getTask(params) {
@@ -270,7 +404,7 @@ async function getTask(params) {
   if (params.wait_seconds) {
     await waitForTask(task, params.wait_seconds);
   }
-  return formatTask(task);
+  return formatTask(task, { maxOutputChars: Math.max(0, Number(params.max_output_chars) || 0) });
 }
 
 function listTasks(params) {
@@ -313,7 +447,7 @@ function cancelTask(params) {
       } catch {}
     }
   }
-  persistTask(task);
+  persistTaskAsync(task);
   for (const w of task.waiters) w();
   task.waiters.clear();
   return { task_id: id, status: "cancelled" };
@@ -323,8 +457,13 @@ const TOOLS = [
   {
     name: "worker_list_providers",
     description:
-      "Auto-detect all supported local AI CLI coding agents on this machine (opencode, antigravity, claude-code, gemini-cli, codex, cursor, aider) and report their capabilities.",
-    inputSchema: { type: "object", properties: {} },
+      "Auto-detect all supported local AI CLI coding agents on this machine (opencode, antigravity, claude-code, gemini-cli, codex, cursor, aider). Cached 60s for <1ms lookups.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        refresh: { type: "boolean", description: "Bypass the 60s provider detection cache.", default: false },
+      },
+    },
   },
   {
     name: "worker_service_status",
@@ -360,22 +499,15 @@ const TOOLS = [
           enum: ["opencode", "antigravity", "claude-code", "gemini-cli", "codex", "cursor", "aider"],
           description: "Provider ID.",
         },
-        filter: {
-          type: "string",
-          description: "Optional case-insensitive substring filter.",
-        },
-        refresh: {
-          type: "boolean",
-          description: "Bypass the 60s cache.",
-          default: false,
-        },
+        filter: { type: "string", description: "Optional case-insensitive substring filter." },
+        refresh: { type: "boolean", description: "Bypass the 60s cache.", default: false },
       },
     },
   },
   {
     name: "worker_start_task",
     description:
-      "Start an asynchronous worker task on ANY installed AI CLI (opencode, antigravity, claude-code, gemini-cli, codex, cursor, aider). Returns task_id immediately (~10ms) for parallel fan-out, with optional git worktree isolation and session continuation.",
+      "Start an asynchronous worker task on ANY installed AI CLI. Returns task_id immediately (~10ms) for parallel fan-out, with optional git worktree isolation (auto-links node_modules/.venv/.env) and session continuation.",
     inputSchema: {
       type: "object",
       required: ["provider", "prompt"],
@@ -385,34 +517,25 @@ const TOOLS = [
           enum: ["opencode", "antigravity", "claude-code", "gemini-cli", "codex", "cursor", "aider"],
           description: "Target CLI worker provider.",
         },
-        prompt: {
-          type: "string",
-          description: "Clear, self-contained task instruction for the worker.",
-        },
-        model: {
-          type: "string",
-          description: "Model name/alias for the chosen provider (required for opencode; optional for others).",
-        },
-        cwd: {
-          type: "string",
-          description: "Absolute working directory for the worker.",
-        },
-        session_id: {
-          type: "string",
-          description: "Optional session/conversation ID from a previous task to continue with review feedback.",
-        },
-        worktree: {
-          type: "string",
-          description: "Optional git worktree name to isolate parallel edits across workers.",
+        prompt: { type: "string", description: "Clear, self-contained task instruction for the worker." },
+        model: { type: "string", description: "Model name/alias for the chosen provider (required for opencode; optional for others)." },
+        cwd: { type: "string", description: "Absolute working directory for the worker." },
+        session_id: { type: "string", description: "Optional session/conversation ID from a previous task to continue with review feedback." },
+        worktree: { type: "string", description: "Optional git worktree name to isolate parallel edits across workers." },
+        link_deps: {
+          type: "boolean",
+          description: "When creating a git worktree, automatically junction/symlink node_modules & .venv and copy .env/.env.local (default true).",
+          default: true,
         },
         auto_approve: {
           type: "boolean",
           description: "Allow the worker to edit files / run commands without interactive prompts. Keep false for read-only analysis.",
           default: false,
         },
-        wait_seconds: {
+        wait_seconds: { type: "number", description: "Optional seconds (0-60) to wait before returning. Use 0 for parallel fan-out.", default: 0 },
+        max_output_chars: {
           type: "number",
-          description: "Optional seconds (0-60) to wait before returning. Use 0 for parallel fan-out.",
+          description: "Optional max characters to return in output (0 = unlimited). Truncated responses include log_path.",
           default: 0,
         },
       },
@@ -421,13 +544,42 @@ const TOOLS = [
   {
     name: "worker_get_task",
     description:
-      "Get the status, output, session_id, token usage, and tool events of any worker task. Optionally wait up to wait_seconds (max 60).",
+      "Get the status, output, session_id, token usage, and tool events of a single worker task. Optionally wait up to wait_seconds (max 60).",
     inputSchema: {
       type: "object",
       required: ["task_id"],
       properties: {
         task_id: { type: "string", description: "Task ID returned by worker_start_task." },
         wait_seconds: { type: "number", description: "Seconds (0-60) to wait for completion.", default: 0 },
+        max_output_chars: {
+          type: "number",
+          description: "Optional max characters to return in output (0 = unlimited).",
+          default: 0,
+        },
+      },
+    },
+  },
+  {
+    name: "worker_wait_tasks",
+    description:
+      "Wait for multiple parallel worker tasks in a single MCP call (mode='all' waits for every task; mode='any' returns as soon as the first task finishes). Eliminates repeated polling round-trips.",
+    inputSchema: {
+      type: "object",
+      required: ["task_ids"],
+      properties: {
+        task_ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "List of task IDs to wait on.",
+        },
+        mode: {
+          type: "string",
+          enum: ["all", "any"],
+          description: "Wait for 'all' tasks or return as soon as 'any' task finishes (default: 'all').",
+          default: "all",
+        },
+        wait_seconds: { type: "number", description: "Max seconds (0-60) to wait (default: 25).", default: 25 },
+        max_output_chars: { type: "number", description: "Optional max output chars per task (0 = unlimited).", default: 0 },
       },
     },
   },
@@ -457,6 +609,24 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: "worker_cleanup_worktree",
+    description:
+      "Cleanly remove a temporary git worktree created for parallel worker edits (safely unlinks node_modules/.venv junctions first, runs git worktree remove & prune, and optionally deletes the worker/<name> branch).",
+    inputSchema: {
+      type: "object",
+      required: ["worktree"],
+      properties: {
+        worktree: { type: "string", description: "Worktree name passed to worker_start_task." },
+        cwd: { type: "string", description: "Path inside the git repository (defaults to server cwd)." },
+        delete_branch: {
+          type: "boolean",
+          description: "Also delete the temporary worker/<name> git branch (default false).",
+          default: false,
+        },
+      },
+    },
+  },
 ];
 
 function send(msg) {
@@ -475,6 +645,8 @@ async function handleRequest(msg) {
 
   try {
     if (method === "initialize") {
+      // Proactive non-blocking warm-up of installed daemons so first task has zero cold-start
+      warmUpInstalledDaemons();
       sendResult(id, {
         protocolVersion: params?.protocolVersion || "2025-03-26",
         capabilities: { tools: {} },
@@ -497,7 +669,7 @@ async function handleRequest(msg) {
 
       switch (toolName) {
         case "worker_list_providers":
-          data = { providers: listProviders() };
+          data = { providers: listProviders(Boolean(args.refresh)) };
           break;
         case "worker_service_status": {
           const adapter = getAdapter(args.provider);
@@ -533,11 +705,17 @@ async function handleRequest(msg) {
         case "worker_get_task":
           data = await getTask(args);
           break;
+        case "worker_wait_tasks":
+          data = await waitForTasks(args);
+          break;
         case "worker_list_tasks":
           data = listTasks(args);
           break;
         case "worker_cancel_task":
           data = cancelTask(args);
+          break;
+        case "worker_cleanup_worktree":
+          data = await cleanupWorktree(args);
           break;
         default:
           sendError(id, -32601, `Unknown tool: ${toolName}`);
