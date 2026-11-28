@@ -1309,12 +1309,12 @@ const TOOLS = [
 ];
 
 const SERVER_INSTRUCTIONS = [
-  "You are the Lead orchestrating local AI CLI workers via cli-orchestrator-mcp v3.",
+  "You are the Lead orchestrating multiple local AI CLI agents via cli-orchestrator-mcp v3.",
   "1. Call worker_list_providers first to see which CLIs are installed and available_as_worker=true (never invoke is_host_client=true).",
-  "2. For independent parallel jobs, use worker_start_task(..., wait_seconds: 0) + worker_wait_tasks. For multi-stage pipelines (e.g. build -> integrate -> review), use worker_run_workflow with depends_on and {{nodeId.output}}.",
-  "3. When 2+ workers edit the same git repo concurrently, pass distinct worktree names and clean up afterwards with worker_cleanup_worktree.",
-  "4. Keep auto_approve=false for read-only reviews and copy_env=false unless explicitly needed.",
-  "5. Check worker_stats for provider latency/reliability, verify outputs/git diff as Lead, and iterate via session_id.",
+  "2. For independent parallel jobs (e.g. multi-model second opinions, parallel research, or parallel tasks), use worker_start_task(..., wait_seconds: 0) + worker_wait_tasks. For multi-stage pipelines (e.g. research -> synthesize -> review), use worker_run_workflow with depends_on and {{nodeId.output}}.",
+  "3. Optional for git repos: when 2+ workers edit the same repository concurrently, pass distinct worktree names and clean up afterwards with worker_cleanup_worktree.",
+  "4. Keep auto_approve=false for read-only research, writing, and reviews; confirm with the user before enabling auto_approve=true for file mutations.",
+  "5. Check worker_stats for provider latency/reliability, verify outputs as Lead, and iterate via session_id.",
 ].join("\n");
 
 function send(msg) {

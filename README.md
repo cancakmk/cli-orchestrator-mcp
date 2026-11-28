@@ -8,34 +8,46 @@
 [![Protocol](https://img.shields.io/badge/Protocol-MCP%20(stdio)-purple.svg)](https://modelcontextprotocol.io/)
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](#)
 
-**Let ANY MCP-compatible AI IDE act as the Lead, and orchestrate MULTIPLE local AI CLI coding agents in parallel.**
+**Let ANY MCP client act as the Lead, and orchestrate MULTIPLE local AI CLIs in parallel — for research, analysis, writing, multi-model consensus, AND software engineering.**
 
-`cli-orchestrator-mcp` is a **vendor-neutral, zero-dependency, asynchronous task-based MCP server** with a pluggable adapter architecture. Any IDE (**Antigravity, Claude Code, Cursor, VS Code, Windsurf, Cline / Roo Code, Zed**) can simultaneously dispatch tasks across **7 major local CLI agents** (**OpenCode, Antigravity CLI, Claude Code, Gemini CLI, OpenAI Codex, Cursor Agent CLI, and Aider**) with automatic `git worktree` isolation and stateful `session_id` continuation.
+`cli-orchestrator-mcp` is a **general-purpose, vendor-neutral, zero-dependency, asynchronous DAG orchestration MCP server**. Any MCP client (**Claude Desktop, Antigravity, Cursor, Claude Code, VS Code, Windsurf, Cline / Roo Code, Zed**) can coordinate **7 local AI CLIs** (**OpenCode, Antigravity CLI, Claude Code, Gemini CLI, OpenAI Codex, Cursor Agent CLI, and Aider**) simultaneously with DAG pipelines, priority queuing, stateful `session_id` follow-ups, and optional `git worktree` isolation for code repositories.
 
-[Architecture](#architecture-hub-and-spoke-multi-ide-control) • [Supported CLIs](#supported-cli-workers-7-adapters) • [Benchmarks](#benchmarks-direct-cli-vs-cli-orchestrator-mcp) • [Tools](#mcp-tool-reference) • [Quick Start](#quick-start-zero-clone-via-npx) • [Lead Skill](#lead-orchestration-skill-optional)
+[Use Cases](#use-cases-not-just-for-coding) • [Architecture](#architecture-hub-and-spoke-multi-agent-control) • [Supported CLIs](#supported-cli-workers-7-adapters) • [Benchmarks](#benchmarks-direct-cli-vs-cli-orchestrator-mcp) • [Tools](#mcp-tool-reference) • [Quick Start](#quick-start-zero-clone-via-npx)
 
 ---
 
-## Architecture (Hub-and-Spoke Multi-IDE Control)
+## Use Cases (Not Just for Coding)
+
+| Use Case | How `cli-orchestrator-mcp` Helps |
+| :--- | :--- |
+| **Multi-Model Council / Second Opinion** | Send the same question, strategy doc, or decision to 3 different models (`OpenCode` + `Claude` + `Gemini`) in parallel and synthesize the best answer. |
+| **Research & Report Pipelines (DAG)** | Run parallel workers to summarize documents & analyze data, then automatically feed `{{node.output}}` into a synthesis & fact-check worker in 1 call. |
+| **Content, Docs & Translation** | Draft in one model, critique/edit in a second model, and localize in a third — all tracked via `session_id` and `worker_stats`. |
+| **Data & Log Analysis** | Split large datasets or log folders across multiple concurrent workers with bounded memory caps and `worker_wait_tasks`. |
+| **Software Engineering *(Optional `worktree`)*** | Fan out backend, frontend, tests, and code review across isolated `git worktree`s without merge collisions. |
+
+---
+
+## Architecture (Hub-and-Spoke Multi-Agent Control)
 
 ```mermaid
 flowchart LR
-    Lead["Any Lead IDE\n(Antigravity / Cursor / Claude Code / VS Code / Windsurf)"]
-    MCP["cli-orchestrator-mcp\n(Async Task Registry + Git Worktree Manager)"]
+    Lead["Any MCP Client / Lead\n(Claude Desktop / Antigravity / Cursor / Claude Code / VS Code)"]
+    MCP["cli-orchestrator-mcp v3\n(DAG Engine + Priority Queue + Session & Worktree Manager)"]
     OC["OpenCode CLI\n(warm service daemon)"]
-    AGY["Antigravity CLI (agy)\n(isolated worktree)"]
-    CC["Claude Code CLI\n(isolated worktree)"]
-    OTH["Gemini / Codex / Cursor / Aider\n(isolated worktree)"]
+    AGY["Antigravity CLI (agy)"]
+    CC["Claude Code CLI"]
+    OTH["Gemini / Codex / Cursor / Aider"]
 
-    Lead <-->|"JSON-RPC 2.0 (stdio)\n~25 ms async dispatch"| MCP
+    Lead <-->|"JSON-RPC 2.0 (stdio)\n~20 ms async dispatch"| MCP
     MCP --> OC
     MCP --> AGY
     MCP --> CC
     MCP --> OTH
 ```
 
-- **1 Lead → N Different Workers:** Combine subscriptions on one machine (e.g., fast UI/boilerplate on one CLI, deep architecture on another, independent code review on a third) in a single parallel wave.
-- **Universal `git worktree` Isolation:** Providers with native worktree flags use them directly; for all other CLIs, the MCP server automatically creates and manages isolated git worktrees so concurrent edits never collide.
+- **1 Lead → N Different Workers:** Combine all your local AI subscriptions on one machine in a single parallel wave or multi-stage DAG.
+- **Works in Any Folder:** No git repo required for research, writing, or analysis; optional `git worktree` isolation activates automatically when you pass `worktree` in a git repo.
 - **100% Vendor-Neutral:** Pure `worker_*` tool surface with zero hardcoded providers or external npm dependencies.
 
 ---
@@ -199,8 +211,8 @@ Check which local AI CLIs are installed and ready on your machine:
 npx -y github:cancakmk/cli-orchestrator-mcp --doctor
 ```
 
-### Antigravity / Cursor / Windsurf / Cline / Roo Code
-Add to `mcp_config.json` (or `.cursor/mcp.json`):
+### Claude Desktop / Antigravity / Cursor / Windsurf / Cline / Roo Code
+Add to `claude_desktop_config.json`, `mcp_config.json`, or `.cursor/mcp.json`:
 ```json
 {
   "mcpServers": {
