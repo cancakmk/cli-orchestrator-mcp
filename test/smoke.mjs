@@ -59,7 +59,8 @@ try {
   });
   assert.equal(init.result.serverInfo.name, "cli-orchestrator-mcp");
   assert.equal(init.result.serverInfo.version, "2.2.0");
-  console.log("PASS: initialize (cli-orchestrator-mcp v2.2.0)");
+  assert.match(init.result.instructions, /worker_list_providers/);
+  console.log("PASS: initialize (cli-orchestrator-mcp v2.2.0 + built-in instructions)");
 
   const toolsRes = await c1.rpc("tools/list");
   assert.equal(toolsRes.result.tools.length, 9);

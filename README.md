@@ -206,9 +206,11 @@ npm test
 
 ---
 
-## Lead Orchestration Skill
+## Lead Orchestration Skill (Optional)
 
-Copy [`skills/cli-orchestrator-lead/SKILL.md`](skills/cli-orchestrator-lead/SKILL.md) into your IDE's skills folder so your Lead agent automatically follows Hub-and-Spoke multi-CLI orchestration rules: provider discovery, model tiering, parallel `worktree` isolation, recursion prevention, and `session_id` iteration.
+**No extra setup required:** `cli-orchestrator-mcp` automatically sends core Lead orchestration instructions via the standard MCP `initialize.instructions` field as soon as your IDE connects.
+
+For deeper customization, you can also copy [`skills/cli-orchestrator-lead/SKILL.md`](skills/cli-orchestrator-lead/SKILL.md) into your IDE's skills folder.
 
 ## Configuration & Environment Variables
 

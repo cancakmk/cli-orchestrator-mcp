@@ -698,6 +698,15 @@ async function handleRequest(msg) {
   if (id === undefined || id === null) return;
 
   try {
+const SERVER_INSTRUCTIONS = [
+  "You are the Lead orchestrating local AI CLI workers via cli-orchestrator-mcp.",
+  "1. Call worker_list_providers first to see which CLIs are installed and available_as_worker=true (never invoke is_host_client=true).",
+  "2. Fan out independent tasks in parallel using worker_start_task(..., wait_seconds: 0), then collect them in one call with worker_wait_tasks.",
+  "3. When 2+ workers edit the same git repo concurrently, pass a distinct worktree name to each editing worker, and clean up afterwards with worker_cleanup_worktree.",
+  "4. Keep auto_approve=false for read-only reviews; ask user confirmation before setting auto_approve=true directly on an active branch without a worktree.",
+  "5. Verify outputs/git diff as Lead, and iterate on revisions by passing session_id back to worker_start_task.",
+].join("\n");
+
     if (method === "initialize") {
       if (!hostProvider && params?.clientInfo?.name) {
         hostProvider = detectHostProvider(params.clientInfo.name);
@@ -708,6 +717,7 @@ async function handleRequest(msg) {
         protocolVersion: params?.protocolVersion || "2025-03-26",
         capabilities: { tools: {} },
         serverInfo: SERVER_INFO,
+        instructions: SERVER_INSTRUCTIONS,
       });
       return;
     }
