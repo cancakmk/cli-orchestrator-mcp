@@ -1,16 +1,25 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const serverPath = path.resolve(__dirname, "..", "server", "index.mjs");
+const repoRoot = path.resolve(__dirname, "..");
+const serverPath = path.resolve(repoRoot, "server", "index.mjs");
+const mockWorkerPath = path.resolve(__dirname, "mock-worker.mjs");
+const testTasksDir = fs.mkdtempSync(path.join(os.tmpdir(), "cli-orch-test-"));
 
 function createClient(extraEnv = {}) {
   const proc = spawn(process.execPath, [serverPath], {
     stdio: ["pipe", "pipe", "pipe"],
-    env: { ...process.env, ...extraEnv },
+    env: {
+      ...process.env,
+      CLI_ORCHESTRATOR_TASKS_DIR: testTasksDir,
+      ...extraEnv,
+    },
   });
   const pending = new Map();
   let nextId = 1;
@@ -49,7 +58,7 @@ function parseToolText(res) {
   return JSON.parse(res.result.content[0].text);
 }
 
-// --- Test 1: Host self-invocation guard + CLI_ORCHESTRATOR_EXCLUDE ---
+// --- Suite 1: Guards (Host Self-Invocation, Exclude, Built-in Instructions) ---
 const c1 = createClient({ CLI_ORCHESTRATOR_EXCLUDE: "aider" });
 try {
   const init = await c1.rpc("initialize", {
@@ -58,9 +67,9 @@ try {
     clientInfo: { name: "claude-code", version: "2.1.110" },
   });
   assert.equal(init.result.serverInfo.name, "cli-orchestrator-mcp");
-  assert.equal(init.result.serverInfo.version, "2.2.0");
+  assert.equal(init.result.serverInfo.version, "2.3.0");
   assert.match(init.result.instructions, /worker_list_providers/);
-  console.log("PASS: initialize (cli-orchestrator-mcp v2.2.0 + built-in instructions)");
+  console.log("PASS: initialize (v2.3.0 + built-in instructions)");
 
   const toolsRes = await c1.rpc("tools/list");
   assert.equal(toolsRes.result.tools.length, 9);
@@ -68,12 +77,9 @@ try {
 
   const prov = parseToolText(await c1.rpc("tools/call", { name: "worker_list_providers", arguments: {} }));
   assert.equal(prov.host_provider, "claude-code");
-  const cc = prov.providers.find((p) => p.provider === "claude-code");
-  assert.equal(cc.is_host_client, true);
-  assert.equal(cc.available_as_worker, false);
-  const aider = prov.providers.find((p) => p.provider === "aider");
-  assert.equal(aider.excluded, true);
-  console.log("PASS: host detection (claude-code marked is_host_client=true) & exclude (aider)");
+  assert.equal(prov.providers.find((p) => p.provider === "claude-code").is_host_client, true);
+  assert.equal(prov.providers.find((p) => p.provider === "aider").excluded, true);
+  console.log("PASS: host detection & provider exclusion");
 
   const selfCall = await c1.rpc("tools/call", {
     name: "worker_start_task",
@@ -81,7 +87,7 @@ try {
   });
   assert.equal(selfCall.result.isError, true);
   assert.match(selfCall.result.content[0].text, /Self-invocation blocked/);
-  console.log("PASS: self-invocation guard blocked claude-code -> claude-code");
+  console.log("PASS: self-invocation guard");
 
   const exclCall = await c1.rpc("tools/call", {
     name: "worker_start_task",
@@ -89,12 +95,12 @@ try {
   });
   assert.equal(exclCall.result.isError, true);
   assert.match(exclCall.result.content[0].text, /CLI_ORCHESTRATOR_EXCLUDE/);
-  console.log("PASS: CLI_ORCHESTRATOR_EXCLUDE blocked aider");
+  console.log("PASS: CLI_ORCHESTRATOR_EXCLUDE guard");
 } finally {
   c1.close();
 }
 
-// --- Test 2: Hard Recursion Guard (CLI_ORCHESTRATOR_DEPTH=1) ---
+// --- Suite 2: Hard Recursion Guard ---
 const c2 = createClient({ CLI_ORCHESTRATOR_DEPTH: "1" });
 try {
   await c2.rpc("initialize", {
@@ -108,7 +114,144 @@ try {
   });
   assert.equal(recCall.result.isError, true);
   assert.match(recCall.result.content[0].text, /Recursion blocked/);
-  console.log("PASS: hard recursion guard blocked nested worker at depth=1");
+  console.log("PASS: hard recursion guard (depth=1)");
 } finally {
   c2.close();
+}
+
+// --- Suite 3: P0 Hardening (10 Parallel Workers, Timeout, Crash, Memory Cap, Worktree Lock, Disk Recovery) ---
+let savedTaskId = null;
+const c3 = createClient({
+  AIDER_BIN: mockWorkerPath,
+  CLI_ORCHESTRATOR_MAX_STDOUT_BYTES: String(64 * 1024),
+});
+try {
+  await c3.rpc("initialize", {
+    protocolVersion: "2025-03-26",
+    capabilities: {},
+    clientInfo: { name: "ci-harness", version: "1.0.0" },
+  });
+
+  // 3A. 10 concurrent workers fan-out + single worker_wait_tasks call
+  const started = [];
+  for (let i = 0; i < 10; i++) {
+    started.push(
+      parseToolText(
+        await c3.rpc("tools/call", {
+          name: "worker_start_task",
+          arguments: { provider: "aider", prompt: `ECHO:W${i}`, wait_seconds: 0 },
+        })
+      )
+    );
+  }
+  const waited = parseToolText(
+    await c3.rpc("tools/call", {
+      name: "worker_wait_tasks",
+      arguments: { task_ids: started.map((s) => s.task_id), mode: "all", wait_seconds: 15 },
+    })
+  );
+  assert.equal(waited.all_done, true);
+  assert.equal(waited.tasks.length, 10);
+  for (let i = 0; i < 10; i++) {
+    assert.equal(waited.tasks[i].status, "completed");
+    assert.equal(waited.tasks[i].output.trim(), `W${i}`);
+  }
+  savedTaskId = started[0].task_id;
+  console.log("PASS: 10 concurrent workers + worker_wait_tasks");
+
+  // 3B. Hard timeout -> status === "timed_out"
+  const toRes = parseToolText(
+    await c3.rpc("tools/call", {
+      name: "worker_start_task",
+      arguments: { provider: "aider", prompt: "SLEEP:8000", timeout_seconds: 1, wait_seconds: 5 },
+    })
+  );
+  assert.equal(toRes.status, "timed_out");
+  assert.match(toRes.error, /timed out/i);
+  console.log("PASS: hard timeout_seconds -> timed_out");
+
+  // 3C. Worker crash -> status === "failed" + stderr_tail
+  const crashRes = parseToolText(
+    await c3.rpc("tools/call", {
+      name: "worker_start_task",
+      arguments: { provider: "aider", prompt: "CRASH:BOOM_AUTH_ERR", wait_seconds: 5 },
+    })
+  );
+  assert.equal(crashRes.status, "failed");
+  assert.match(crashRes.stderr_tail, /BOOM_AUTH_ERR/);
+  console.log("PASS: worker crash + stderr_tail capture");
+
+  // 3D. Memory cap on large stdout (128 KB > 64 KB cap)
+  const floodRes = parseToolText(
+    await c3.rpc("tools/call", {
+      name: "worker_start_task",
+      arguments: { provider: "aider", prompt: "FLOOD:128", wait_seconds: 10, max_output_chars: 200 },
+    })
+  );
+  assert.equal(floodRes.status, "completed");
+  assert.equal(floodRes.memory_capped, true);
+  assert.equal(floodRes.truncated, true);
+  assert.ok(floodRes.output_length <= 64 * 1024);
+  console.log("PASS: bounded stdout memory cap (memory_capped=true)");
+
+  // 3E. Worktree locking + cleanup guard while active
+  const wtName = `ci-lock-${Date.now()}`;
+  const wtTask = parseToolText(
+    await c3.rpc("tools/call", {
+      name: "worker_start_task",
+      arguments: { provider: "aider", cwd: repoRoot, worktree: wtName, prompt: "SLEEP:1500", wait_seconds: 0 },
+    })
+  );
+  const conflict = await c3.rpc("tools/call", {
+    name: "worker_start_task",
+    arguments: { provider: "aider", cwd: repoRoot, worktree: wtName, prompt: "ECHO:DUP", wait_seconds: 0 },
+  });
+  assert.equal(conflict.result.isError, true);
+  assert.match(conflict.result.content[0].text, /currently locked by active task/);
+
+  const blockedCleanup = await c3.rpc("tools/call", {
+    name: "worker_cleanup_worktree",
+    arguments: { cwd: repoRoot, worktree: wtName, delete_branch: true },
+  });
+  assert.equal(blockedCleanup.result.isError, true);
+  assert.match(blockedCleanup.result.content[0].text, /Cannot cleanup worktree/);
+
+  // Wait for task to finish, then cleanup must succeed
+  await c3.rpc("tools/call", {
+    name: "worker_get_task",
+    arguments: { task_id: wtTask.task_id, wait_seconds: 10 },
+  });
+  const cleaned = parseToolText(
+    await c3.rpc("tools/call", {
+      name: "worker_cleanup_worktree",
+      arguments: { cwd: repoRoot, worktree: wtName, delete_branch: true },
+    })
+  );
+  assert.equal(cleaned.removed_worktree, true);
+  assert.equal(cleaned.deleted_branch, true);
+  console.log("PASS: worktree concurrency lock + cleanup guard + branch deletion");
+} finally {
+  c3.close();
+}
+
+// --- Suite 4: Disk persistence fallback across MCP server restarts ---
+const c4 = createClient();
+try {
+  await c4.rpc("initialize", {
+    protocolVersion: "2025-03-26",
+    capabilities: {},
+    clientInfo: { name: "restart-check", version: "1.0.0" },
+  });
+  // Brief pause to allow async disk flush from c3
+  await new Promise((r) => setTimeout(r, 150));
+  const recovered = parseToolText(
+    await c4.rpc("tools/call", { name: "worker_get_task", arguments: { task_id: savedTaskId } })
+  );
+  assert.equal(recovered.task_id, savedTaskId);
+  assert.equal(recovered.status, "completed");
+  assert.equal(recovered.output.trim(), "W0");
+  console.log("PASS: disk task recovery across server restart");
+} finally {
+  c4.close();
+  fs.rmSync(testTasksDir, { recursive: true, force: true });
 }

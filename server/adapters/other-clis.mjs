@@ -117,6 +117,9 @@ export const aiderAdapter = {
     const args = ["--message", prompt, "--no-auto-commits"];
     if (autoApprove === true) args.push("--yes");
     if (model) args.push("--model", model);
+    if (bin.endsWith(".mjs") || bin.endsWith(".js")) {
+      return { command: process.execPath, args: [bin, ...args] };
+    }
     return { command: bin, args };
   },
 

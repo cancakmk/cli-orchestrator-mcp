@@ -1,7 +1,7 @@
 # cli-orchestrator-mcp
 
 [![CI](https://github.com/cancakmk/cli-orchestrator-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/cancakmk/cli-orchestrator-mcp/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/Version-2.2.0-blue.svg)](package.json)
+[![Version](https://img.shields.io/badge/Version-2.3.0-blue.svg)](package.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D18-339933.svg)](https://nodejs.org/)
 [![Dependencies](https://img.shields.io/badge/Dependencies-0-brightgreen.svg)](#)
@@ -224,13 +224,13 @@ For deeper customization, you can also copy [`skills/cli-orchestrator-lead/SKILL
 | `OPENCODE_BIN`, `AGY_BIN`, `CLAUDE_BIN`, `GEMINI_BIN`, `CODEX_BIN`, `CURSOR_BIN`, `AIDER_BIN` | Auto-detected | Optional explicit binary path override per CLI provider. |
 | `BENCH_MODEL` | `opencode-go/deepseek-v4.1-flash` | Model used by `npm run bench` for OpenCode runs. |
 
-## Security, Privacy & Recursion Guard (v2.2)
+## Security, Reliability & Recursion Guard (v2.3)
 
-- **Zero credentials stored:** Uses only your locally authenticated CLI sessions.
-- **Safe by default:** `auto_approve` defaults to `false` (read-only / plan mode across supported CLIs).
-- **Automatic Self-Invocation Guard:** Detects the host MCP client (`clientInfo.name` on `initialize`, e.g., `claude-code` or `antigravity`), marks `is_host_client: true` in `worker_list_providers`, and blocks calling the same CLI unless `allow_self: true` is explicitly passed.
-- **Hard Recursion Guard (`CLI_ORCHESTRATOR_DEPTH`):** Every spawned worker receives `CLI_ORCHESTRATOR_DEPTH = depth + 1`. If a worker attempts to invoke this MCP server recursively, execution is rejected immediately.
-- **Manual Exclusion (`CLI_ORCHESTRATOR_EXCLUDE`):** Disable any provider completely via environment variable.
+- **Zero credentials stored & secret isolation:** Uses only your locally authenticated CLI sessions. New git worktrees link `node_modules`/`.venv` by default but **never copy `.env` files** unless `copy_env: true` is explicitly passed.
+- **Worktree concurrency locking:** Prevents two active workers from mutating the same `worktree` simultaneously and blocks `worker_cleanup_worktree` while a task still owns that worktree.
+- **Process-tree termination & hard timeouts:** Kills full process trees on both Windows (`taskkill /T /F`) and POSIX (`detached: true` + `process.kill(-pid)`), with configurable `timeout_seconds` (default `300s`, status `timed_out`) and graceful `SIGINT`/`SIGTERM` shutdown.
+- **Bounded memory & restart recovery:** Caps in-memory `stdout` (`4 MB`) and `stderr` (`512 KB`) to prevent OOM from noisy workers, while persisting task snapshots to disk for cross-restart `worker_get_task` lookup.
+- **Automatic Self-Invocation & Recursion Guards:** Detects the host MCP client (`clientInfo.name`), blocks self-invocation unless `allow_self: true`, supports `CLI_ORCHESTRATOR_EXCLUDE`, and enforces `CLI_ORCHESTRATOR_DEPTH` to make infinite loops impossible.
 
 ## License
 

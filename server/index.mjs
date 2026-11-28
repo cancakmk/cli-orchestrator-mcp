@@ -20,8 +20,11 @@ import { execCmd } from "./adapters/utils.mjs";
 
 const SERVER_INFO = {
   name: "cli-orchestrator-mcp",
-  version: "2.2.0",
+  version: "2.3.0",
 };
+
+const MAX_STDOUT_BYTES = Math.max(64 * 1024, Number(process.env.CLI_ORCHESTRATOR_MAX_STDOUT_BYTES || 4 * 1024 * 1024));
+const MAX_STDERR_BYTES = Math.max(16 * 1024, Number(process.env.CLI_ORCHESTRATOR_MAX_STDERR_BYTES || 512 * 1024));
 
 const CURRENT_DEPTH = Math.max(0, Number(process.env.CLI_ORCHESTRATOR_DEPTH || 0) || 0);
 const MAX_DEPTH = Math.max(1, Number(process.env.CLI_ORCHESTRATOR_MAX_DEPTH || 1) || 1);
@@ -67,6 +70,7 @@ function resolveTasksDir() {
 
 const TASKS_DIR = resolveTasksDir();
 const tasks = new Map();
+const worktreeLocks = new Map(); // lockKey -> taskId
 
 function getTaskLogPath(taskId) {
   return TASKS_DIR ? path.join(TASKS_DIR, `${taskId}.json`) : null;
@@ -108,8 +112,9 @@ function formatTask(task, { includeRawErrors = false, maxOutputChars = 0 } = {})
   if (truncated) {
     result.log_path = getTaskLogPath(task.id);
   }
+  if (task.memoryCapped) result.memory_capped = true;
   if (task.error) result.error = task.error;
-  if (task.stderr && (task.status === "failed" || task.status === "running")) {
+  if (task.stderr && (task.status === "failed" || task.status === "timed_out" || task.status === "running")) {
     result.stderr_tail = task.stderr.trim().slice(-400);
   }
   if (includeRawErrors && task.stderr) result.stderr = task.stderr;
@@ -173,38 +178,41 @@ async function waitForTasks(params) {
   };
 }
 
-function linkWorktreeExtras(topLevel, wtPath, linkDeps = true) {
-  if (!linkDeps) return [];
+function linkWorktreeExtras(topLevel, wtPath, { linkDeps = true, copyEnv = false } = {}) {
   const linked = [];
 
-  // Symlink/junction heavy dependency dirs so workers don't waste time re-installing
-  for (const dirName of ["node_modules", ".venv"]) {
-    const src = path.join(topLevel, dirName);
-    const dst = path.join(wtPath, dirName);
-    if (fs.existsSync(src) && !fs.existsSync(dst)) {
-      try {
-        fs.symlinkSync(src, dst, process.platform === "win32" ? "junction" : "dir");
-        linked.push(dirName);
-      } catch {}
+  if (linkDeps) {
+    // Symlink/junction heavy dependency dirs so workers don't waste time re-installing
+    for (const dirName of ["node_modules", ".venv"]) {
+      const src = path.join(topLevel, dirName);
+      const dst = path.join(wtPath, dirName);
+      if (fs.existsSync(src) && !fs.existsSync(dst)) {
+        try {
+          fs.symlinkSync(src, dst, process.platform === "win32" ? "junction" : "dir");
+          linked.push(dirName);
+        } catch {}
+      }
     }
   }
 
-  // Copy local .env files if present and not tracked
-  for (const envFile of [".env", ".env.local"]) {
-    const src = path.join(topLevel, envFile);
-    const dst = path.join(wtPath, envFile);
-    if (fs.existsSync(src) && !fs.existsSync(dst)) {
-      try {
-        fs.copyFileSync(src, dst);
-        linked.push(envFile);
-      } catch {}
+  // Secret isolation: only copy .env files when explicitly opted in (copy_env: true)
+  if (copyEnv) {
+    for (const envFile of [".env", ".env.local"]) {
+      const src = path.join(topLevel, envFile);
+      const dst = path.join(wtPath, envFile);
+      if (fs.existsSync(src) && !fs.existsSync(dst)) {
+        try {
+          fs.copyFileSync(src, dst);
+          linked.push(envFile);
+        } catch {}
+      }
     }
   }
 
   return linked;
 }
 
-async function ensureGitWorktree(baseCwd, worktreeName, { linkDeps = true } = {}) {
+async function ensureGitWorktree(baseCwd, worktreeName, { linkDeps = true, copyEnv = false } = {}) {
   const safeName = worktreeName.replace(/[^a-zA-Z0-9._-]/g, "-");
   const { stdout: topLevel } = await execCmd("git", ["rev-parse", "--show-toplevel"], {
     cwd: baseCwd,
@@ -213,8 +221,8 @@ async function ensureGitWorktree(baseCwd, worktreeName, { linkDeps = true } = {}
   const wtRoot = path.join(path.dirname(topLevel), `.worktrees-${path.basename(topLevel)}`);
   const wtPath = path.join(wtRoot, safeName);
   if (fs.existsSync(wtPath)) {
-    linkWorktreeExtras(topLevel, wtPath, linkDeps);
-    return wtPath;
+    linkWorktreeExtras(topLevel, wtPath, { linkDeps, copyEnv });
+    return { wtPath, topLevel, safeName };
   }
   fs.mkdirSync(wtRoot, { recursive: true });
   const branchName = `worker/${safeName}`;
@@ -229,8 +237,8 @@ async function ensureGitWorktree(baseCwd, worktreeName, { linkDeps = true } = {}
       timeoutMs: 15000,
     });
   }
-  linkWorktreeExtras(topLevel, wtPath, linkDeps);
-  return wtPath;
+  linkWorktreeExtras(topLevel, wtPath, { linkDeps, copyEnv });
+  return { wtPath, topLevel, safeName };
 }
 
 async function cleanupWorktree(params) {
@@ -243,6 +251,15 @@ async function cleanupWorktree(params) {
     cwd: baseCwd,
     timeoutMs: 10000,
   });
+
+  const lockKey = `${topLevel}::${safeName}`;
+  const holder = worktreeLocks.get(lockKey);
+  if (holder) {
+    throw new Error(
+      `Cannot cleanup worktree '${safeName}': active task '${holder}' is currently using it. Wait for or cancel that task first.`
+    );
+  }
+
   const wtRoot = path.join(path.dirname(topLevel), `.worktrees-${path.basename(topLevel)}`);
   const wtPath = path.join(wtRoot, safeName);
   const branchName = `worker/${safeName}`;
@@ -288,9 +305,20 @@ function killProcessTree(child) {
   if (process.platform === "win32") {
     spawn("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true });
   } else {
+    // Kill entire process group (spawned with detached: true on POSIX)
     try {
-      child.kill("SIGTERM");
-    } catch {}
+      process.kill(-pid, "SIGTERM");
+    } catch {
+      try {
+        child.kill("SIGTERM");
+      } catch {}
+    }
+  }
+}
+
+function releaseWorktreeLock(task) {
+  if (task.worktreeLockKey && worktreeLocks.get(task.worktreeLockKey) === task.id) {
+    worktreeLocks.delete(task.worktreeLockKey);
   }
 }
 
@@ -298,6 +326,7 @@ function shutdownRunningTasks() {
   for (const task of tasks.values()) {
     if (task.status === "running") {
       if (task.timeoutHandle) clearTimeout(task.timeoutHandle);
+      releaseWorktreeLock(task);
       task.status = "cancelled";
       task.finishedAt = Date.now();
       killProcessTree(task.child);
@@ -352,33 +381,69 @@ async function startTask(params) {
     throw new Error(`Working directory does not exist: ${cwd}`);
   }
 
+  const id = `wk_${crypto.randomBytes(4).toString("hex")}`;
   const requestedWorktree = params.worktree ? String(params.worktree).trim() : null;
   let nativeWorktree = null;
+  let worktreeLockKey = null;
+
   if (requestedWorktree) {
+    const safeName = requestedWorktree.replace(/[^a-zA-Z0-9._-]/g, "-");
     if (adapter.supportsNativeWorktree) {
+      worktreeLockKey = `${cwd}::${safeName}`;
+      const existing = worktreeLocks.get(worktreeLockKey);
+      if (existing) {
+        throw new Error(
+          `Worktree '${safeName}' is currently locked by active task '${existing}'. Use a distinct worktree name or wait for it to finish.`
+        );
+      }
+      worktreeLocks.set(worktreeLockKey, id);
       nativeWorktree = requestedWorktree;
     } else {
-      cwd = await ensureGitWorktree(cwd, requestedWorktree, {
-        linkDeps: params.link_deps !== false,
+      const { stdout: topLevel } = await execCmd("git", ["rev-parse", "--show-toplevel"], {
+        cwd,
+        timeoutMs: 10000,
       });
+      worktreeLockKey = `${topLevel}::${safeName}`;
+      const existing = worktreeLocks.get(worktreeLockKey);
+      if (existing) {
+        throw new Error(
+          `Worktree '${safeName}' is currently locked by active task '${existing}'. Use a distinct worktree name or wait for it to finish.`
+        );
+      }
+      worktreeLocks.set(worktreeLockKey, id);
+      try {
+        const wt = await ensureGitWorktree(cwd, requestedWorktree, {
+          linkDeps: params.link_deps !== false,
+          copyEnv: params.copy_env === true,
+        });
+        cwd = wt.wtPath;
+      } catch (err) {
+        worktreeLocks.delete(worktreeLockKey);
+        throw err;
+      }
     }
   }
 
-  if (typeof adapter.beforeRun === "function") {
-    await adapter.beforeRun();
+  let spec;
+  try {
+    if (typeof adapter.beforeRun === "function") {
+      await adapter.beforeRun();
+    }
+
+    spec = adapter.buildSpawnSpec({
+      prompt,
+      model,
+      sessionId: params.session_id ? String(params.session_id) : null,
+      worktree: nativeWorktree,
+      autoApprove: params.auto_approve === true,
+      archived: params.archived !== false,
+      title: params.title ? String(params.title) : null,
+    });
+  } catch (err) {
+    if (worktreeLockKey) worktreeLocks.delete(worktreeLockKey);
+    throw err;
   }
 
-  const spec = adapter.buildSpawnSpec({
-    prompt,
-    model,
-    sessionId: params.session_id ? String(params.session_id) : null,
-    worktree: nativeWorktree,
-    autoApprove: params.auto_approve === true,
-    archived: params.archived !== false,
-    title: params.title ? String(params.title) : null,
-  });
-
-  const id = `wk_${crypto.randomBytes(4).toString("hex")}`;
   const child = spawn(spec.command, spec.args, {
     cwd,
     env: {
@@ -388,6 +453,7 @@ async function startTask(params) {
     },
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
+    detached: process.platform !== "win32",
   });
 
   const task = {
@@ -397,6 +463,7 @@ async function startTask(params) {
     model,
     cwd,
     worktree: requestedWorktree,
+    worktreeLockKey,
     promptPreview: prompt.slice(0, 140),
     sessionId: params.session_id ? String(params.session_id) : null,
     startedAt: Date.now(),
@@ -406,19 +473,32 @@ async function startTask(params) {
     tokens: null,
     cost: 0,
     stderr: "",
+    memoryCapped: false,
     error: null,
     child,
+    timeoutHandle: null,
     waiters: new Set(),
   };
 
   tasks.set(id, task);
 
   let rawStdout = "";
+  let rawStdoutBytes = 0;
   let lineBuf = "";
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk) => {
-    rawStdout += chunk;
-    if (typeof adapter.parseStreamLine === "function") {
+    const chunkBytes = Buffer.byteLength(chunk, "utf8");
+    if (rawStdoutBytes < MAX_STDOUT_BYTES) {
+      const remaining = MAX_STDOUT_BYTES - rawStdoutBytes;
+      const slice = chunkBytes <= remaining ? chunk : chunk.slice(0, remaining);
+      rawStdout += slice;
+      rawStdoutBytes += Buffer.byteLength(slice, "utf8");
+      if (chunkBytes > remaining) task.memoryCapped = true;
+    } else {
+      task.memoryCapped = true;
+    }
+
+    if (typeof adapter.parseStreamLine === "function" && !task.memoryCapped) {
       lineBuf += chunk;
       let idx;
       while ((idx = lineBuf.indexOf("\n")) !== -1) {
@@ -432,6 +512,10 @@ async function startTask(params) {
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", (chunk) => {
     task.stderr += chunk;
+    if (task.stderr.length > MAX_STDERR_BYTES) {
+      task.stderr = task.stderr.slice(-MAX_STDERR_BYTES);
+      task.memoryCapped = true;
+    }
   });
 
   const finish = (status, errMsg = null) => {
@@ -440,6 +524,7 @@ async function startTask(params) {
       clearTimeout(task.timeoutHandle);
       task.timeoutHandle = null;
     }
+    releaseWorktreeLock(task);
     task.status = status;
     task.finishedAt = Date.now();
     if (errMsg && !task.error) task.error = errMsg;
@@ -453,7 +538,7 @@ async function startTask(params) {
     task.timeoutHandle = setTimeout(() => {
       if (task.status !== "running") return;
       killProcessTree(child);
-      finish("failed", `Task timed out after ${timeoutSec}s`);
+      finish("timed_out", `Task timed out after ${timeoutSec}s`);
     }, timeoutSec * 1000);
     task.timeoutHandle.unref?.();
   }
@@ -542,18 +627,14 @@ function cancelTask(params) {
   if (task.status !== "running") {
     return { task_id: id, status: task.status, message: "Task is not running." };
   }
+  if (task.timeoutHandle) {
+    clearTimeout(task.timeoutHandle);
+    task.timeoutHandle = null;
+  }
+  releaseWorktreeLock(task);
   task.status = "cancelled";
   task.finishedAt = Date.now();
-  const pid = task.child?.pid;
-  if (pid) {
-    if (process.platform === "win32") {
-      spawn("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true });
-    } else {
-      try {
-        task.child.kill("SIGTERM");
-      } catch {}
-    }
-  }
+  killProcessTree(task.child);
   persistTaskAsync(task);
   for (const w of task.waiters) w();
   task.waiters.clear();
@@ -631,8 +712,13 @@ const TOOLS = [
         worktree: { type: "string", description: "Optional git worktree name to isolate parallel edits across workers." },
         link_deps: {
           type: "boolean",
-          description: "When creating a git worktree, automatically junction/symlink node_modules & .venv and copy .env/.env.local (default true).",
+          description: "When creating a git worktree, automatically junction/symlink node_modules & .venv (default true).",
           default: true,
+        },
+        copy_env: {
+          type: "boolean",
+          description: "Opt-in to copy .env/.env.local into a new git worktree (default false for secret isolation).",
+          default: false,
         },
         auto_approve: {
           type: "boolean",
@@ -709,7 +795,7 @@ const TOOLS = [
         provider: { type: "string", description: "Optional provider filter." },
         status: {
           type: "string",
-          enum: ["running", "completed", "failed", "cancelled"],
+          enum: ["running", "completed", "failed", "cancelled", "timed_out"],
           description: "Optional status filter.",
         },
       },
