@@ -1,6 +1,6 @@
 {
   "name": "cli-orchestrator-mcp",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "description": "Zero-dependency, async task-based universal MCP server that lets ANY AI IDE lead and orchestrate multiple local CLI coding agents (OpenCode, Antigravity, Claude Code, Gemini CLI, Codex, Cursor, Aider) in parallel.",
   "type": "module",
   "license": "MIT",

@@ -25,6 +25,16 @@ if (prompt.startsWith("ECHO:")) {
   }
   process.stdout.write("RECOVERED_ON_RETRY\n");
   process.exit(0);
+} else if (prompt.startsWith("ENV:")) {
+  const key = prompt.slice(4);
+  const val = process.env[key];
+  process.stdout.write((val === undefined ? "MISSING" : val) + "\n");
+  process.exit(0);
+} else if (prompt.startsWith("TOUCH:")) {
+  const file = prompt.slice(6);
+  fs.writeFileSync(file, "dirty\n", "utf8");
+  process.stdout.write("TOUCHED\n");
+  process.exit(0);
 } else if (prompt.startsWith("SLEEP:")) {
   const ms = Number(prompt.slice(6)) || 500;
   setTimeout(() => {

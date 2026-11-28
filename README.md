@@ -1,7 +1,7 @@
 # cli-orchestrator-mcp
 
 [![CI](https://github.com/cancakmk/cli-orchestrator-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/cancakmk/cli-orchestrator-mcp/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/Version-3.0.0-blue.svg)](package.json)
+[![Version](https://img.shields.io/badge/Version-3.1.0-blue.svg)](package.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D18-339933.svg)](https://nodejs.org/)
 [![Dependencies](https://img.shields.io/badge/Dependencies-0-brightgreen.svg)](#)
@@ -242,6 +242,8 @@ For deeper customization, you can also copy [`skills/cli-orchestrator-lead/SKILL
 | `CLI_ORCHESTRATOR_MAX_STDOUT_BYTES` | `4194304` (4 MB) | In-memory `stdout` cap per worker to prevent OOM (`memory_capped: true`). |
 | `CLI_ORCHESTRATOR_MAX_STDERR_BYTES` | `524288` (512 KB) | In-memory `stderr` ring-buffer cap per worker. |
 | `CLI_ORCHESTRATOR_EXCLUDE` | *(none)* | Comma-separated provider IDs to disable (e.g. `claude-code,aider`). |
+| `CLI_ORCHESTRATOR_ALLOWED_ROOTS` | *(unrestricted)* | Workspace allowlist (`;` on Windows / `:` on Unix or comma-separated) restricting allowed `cwd` paths. |
+| `CLI_ORCHESTRATOR_STRIP_ENV` | *(none)* | Comma-separated env variable names or `PREFIX_*` wildcards stripped before spawning workers (e.g. `AWS_*,DATABASE_URL`). |
 | `CLI_ORCHESTRATOR_HOST` | Auto-detected | Optional explicit host client ID override for the self-invocation guard. |
 | `CLI_ORCHESTRATOR_MAX_DEPTH` | `1` | Maximum nesting depth (`CLI_ORCHESTRATOR_DEPTH`) before recursion is blocked. |
 | `OPENCODE_BIN`, `AGY_BIN`, `CLAUDE_BIN`, `GEMINI_BIN`, `CODEX_BIN`, `CURSOR_BIN`, `AIDER_BIN` | Auto-detected | Optional explicit binary path override per CLI provider. |
@@ -249,8 +251,9 @@ For deeper customization, you can also copy [`skills/cli-orchestrator-lead/SKILL
 
 ## Security, Reliability & Recursion Guard
 
-- **Zero credentials stored & secret isolation:** Uses only your locally authenticated CLI sessions. New git worktrees link `node_modules`/`.venv` by default but **never copy `.env` files** unless `copy_env: true` is explicitly passed.
-- **Worktree concurrency locking:** Prevents two active workers from mutating the same `worktree` simultaneously and blocks `worker_cleanup_worktree` while a task still owns that worktree.
+- **Zero credentials stored & secret isolation:** Uses only your locally authenticated CLI sessions. New git worktrees link `node_modules`/`.venv` by default but **never copy `.env` files** unless `copy_env: true` is explicitly passed. Strip sensitive host variables from child processes via `CLI_ORCHESTRATOR_STRIP_ENV`.
+- **Workspace allowlist (`CLI_ORCHESTRATOR_ALLOWED_ROOTS`):** Restricts all worker `cwd` and cleanup operations to approved root directories (with `realpath` traversal protection).
+- **Safe worktree lifecycle & locking:** Prevents two active workers from mutating the same `worktree` simultaneously, blocks `worker_cleanup_worktree` while a task owns it, and refuses to delete worktrees with uncommitted changes unless `force: true` is passed.
 - **Process-tree termination & hard timeouts:** Kills full process trees on both Windows (`taskkill /T /F`) and POSIX (`detached: true` + `process.kill(-pid)`), with configurable `timeout_seconds` (default `300s`, status `timed_out`) and graceful `SIGINT`/`SIGTERM` shutdown.
 - **Bounded memory & restart recovery:** Caps in-memory `stdout` (`4 MB`) and `stderr` (`512 KB`) to prevent OOM from noisy workers, while persisting task snapshots to disk for cross-restart `worker_get_task` lookup.
 - **Automatic Self-Invocation & Recursion Guards:** Detects the host MCP client (`clientInfo.name`), blocks self-invocation unless `allow_self: true`, supports `CLI_ORCHESTRATOR_EXCLUDE`, and enforces `CLI_ORCHESTRATOR_DEPTH` to make infinite loops impossible.

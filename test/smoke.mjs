@@ -67,9 +67,9 @@ try {
     clientInfo: { name: "claude-code", version: "2.1.110" },
   });
   assert.equal(init.result.serverInfo.name, "cli-orchestrator-mcp");
-  assert.equal(init.result.serverInfo.version, "3.0.0");
+  assert.equal(init.result.serverInfo.version, "3.1.0");
   assert.match(init.result.instructions, /worker_list_providers/);
-  console.log("PASS: initialize (v3.0.0 + built-in instructions)");
+  console.log("PASS: initialize (v3.1.0 + built-in instructions)");
 
   const toolsRes = await c1.rpc("tools/list");
   assert.equal(toolsRes.result.tools.length, 12);
@@ -320,8 +320,99 @@ try {
   assert.ok(stats.providers.aider.total_retries >= 1);
   assert.ok(stats.providers.aider.success_rate > 0);
   console.log(`PASS: worker_stats (total=${stats.providers.aider.total}, retries=${stats.providers.aider.total_retries}, success_rate=${stats.providers.aider.success_rate}%)`);
+
+  // 3K. Dirty worktree cleanup protection (refuse without force=true, succeed with force=true)
+  const dirtyWt = `ci-dirty-${Date.now()}`;
+  const touchTask = parseToolText(
+    await c3.rpc("tools/call", {
+      name: "worker_start_task",
+      arguments: { provider: "aider", cwd: repoRoot, worktree: dirtyWt, prompt: "TOUCH:uncommitted-test.txt", wait_seconds: 10 },
+    })
+  );
+  assert.equal(touchTask.status, "completed");
+
+  const refusedClean = await c3.rpc("tools/call", {
+    name: "worker_cleanup_worktree",
+    arguments: { cwd: repoRoot, worktree: dirtyWt },
+  });
+  assert.equal(refusedClean.result.isError, true);
+  assert.match(refusedClean.result.content[0].text, /Refusing to remove dirty worktree/);
+
+  const forcedClean = parseToolText(
+    await c3.rpc("tools/call", {
+      name: "worker_cleanup_worktree",
+      arguments: { cwd: repoRoot, worktree: dirtyWt, force: true, delete_branch: true },
+    })
+  );
+  assert.equal(forcedClean.removed_worktree, true);
+  console.log("PASS: dirty worktree protection (blocked without force, cleaned with force=true)");
+
+  // 3L. Task cancellation (running worker cancelled cleanly)
+  const cancelTarget = parseToolText(
+    await c3.rpc("tools/call", {
+      name: "worker_start_task",
+      arguments: { provider: "aider", prompt: "SLEEP:10000", wait_seconds: 0 },
+    })
+  );
+  const cancelled = parseToolText(
+    await c3.rpc("tools/call", { name: "worker_cancel_task", arguments: { task_id: cancelTarget.task_id } })
+  );
+  assert.equal(cancelled.status, "cancelled");
+  console.log("PASS: worker_cancel_task (clean process-tree cancellation)");
 } finally {
   c3.close();
+}
+
+// --- Suite 5: Security Allowlist (CLI_ORCHESTRATOR_ALLOWED_ROOTS) & Env Stripping (CLI_ORCHESTRATOR_STRIP_ENV) ---
+const c5 = createClient({
+  AIDER_BIN: mockWorkerPath,
+  CLI_ORCHESTRATOR_ALLOWED_ROOTS: repoRoot,
+  CLI_ORCHESTRATOR_STRIP_ENV: "SUPER_SECRET_*,DB_PASS",
+  SUPER_SECRET_TOKEN: "top-secret-123",
+  DB_PASS: "hunter2",
+  SAFE_VAR: "visible-ok",
+});
+try {
+  await c5.rpc("initialize", {
+    protocolVersion: "2025-03-26",
+    capabilities: {},
+    clientInfo: { name: "security-check", version: "1.0.0" },
+  });
+
+  // Blocked outside allowed roots
+  const outside = await c5.rpc("tools/call", {
+    name: "worker_start_task",
+    arguments: { provider: "aider", cwd: os.tmpdir(), prompt: "ECHO:NOPE" },
+  });
+  assert.equal(outside.result.isError, true);
+  assert.match(outside.result.content[0].text, /Workspace access denied/);
+  console.log("PASS: CLI_ORCHESTRATOR_ALLOWED_ROOTS blocked unauthorized cwd");
+
+  // Stripped secrets vs preserved safe env var inside allowed root
+  const secret1 = parseToolText(
+    await c5.rpc("tools/call", {
+      name: "worker_start_task",
+      arguments: { provider: "aider", cwd: repoRoot, prompt: "ENV:SUPER_SECRET_TOKEN", wait_seconds: 10 },
+    })
+  );
+  const secret2 = parseToolText(
+    await c5.rpc("tools/call", {
+      name: "worker_start_task",
+      arguments: { provider: "aider", cwd: repoRoot, prompt: "ENV:DB_PASS", wait_seconds: 10 },
+    })
+  );
+  const safeVar = parseToolText(
+    await c5.rpc("tools/call", {
+      name: "worker_start_task",
+      arguments: { provider: "aider", cwd: repoRoot, prompt: "ENV:SAFE_VAR", wait_seconds: 10 },
+    })
+  );
+  assert.equal(secret1.output.trim(), "MISSING");
+  assert.equal(secret2.output.trim(), "MISSING");
+  assert.equal(safeVar.output.trim(), "visible-ok");
+  console.log("PASS: CLI_ORCHESTRATOR_STRIP_ENV stripped secrets while preserving safe env");
+} finally {
+  c5.close();
 }
 
 // --- Suite 4: Disk persistence fallback across MCP server restarts ---

@@ -20,7 +20,7 @@ import { execCmd } from "./adapters/utils.mjs";
 
 const SERVER_INFO = {
   name: "cli-orchestrator-mcp",
-  version: "3.0.0",
+  version: "3.1.0",
 };
 
 const MAX_STDOUT_BYTES = Math.max(64 * 1024, Number(process.env.CLI_ORCHESTRATOR_MAX_STDOUT_BYTES || 4 * 1024 * 1024));
@@ -34,6 +34,62 @@ const EXCLUDED_PROVIDERS = new Set(
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean)
 );
+
+const ALLOWED_ROOTS = String(process.env.CLI_ORCHESTRATOR_ALLOWED_ROOTS || "")
+  .split(process.platform === "win32" ? /[;,]/ : /[:,]/)
+  .map((s) => s.trim())
+  .filter(Boolean)
+  .map((p) => {
+    try {
+      return fs.realpathSync(path.resolve(p));
+    } catch {
+      return path.resolve(p);
+    }
+  });
+
+const STRIP_ENV_PATTERNS = String(process.env.CLI_ORCHESTRATOR_STRIP_ENV || "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+function assertAllowedWorkspace(targetDir) {
+  if (ALLOWED_ROOTS.length === 0) return;
+  let resolved;
+  try {
+    resolved = fs.realpathSync(path.resolve(targetDir));
+  } catch {
+    resolved = path.resolve(targetDir);
+  }
+  const norm = (p) => (process.platform === "win32" ? p.toLowerCase() : p);
+  const targetNorm = norm(resolved);
+  const ok = ALLOWED_ROOTS.some((root) => {
+    const r = norm(root);
+    return targetNorm === r || targetNorm.startsWith(r.endsWith(path.sep) ? r : r + path.sep);
+  });
+  if (!ok) {
+    throw new Error(
+      `Workspace access denied: '${resolved}' is outside CLI_ORCHESTRATOR_ALLOWED_ROOTS.`
+    );
+  }
+}
+
+function buildWorkerEnv(providerId) {
+  const env = { ...process.env };
+  if (STRIP_ENV_PATTERNS.length > 0) {
+    for (const key of Object.keys(env)) {
+      const matched = STRIP_ENV_PATTERNS.some((pat) => {
+        if (pat.endsWith("*")) {
+          return key.toUpperCase().startsWith(pat.slice(0, -1).toUpperCase());
+        }
+        return key.toUpperCase() === pat.toUpperCase();
+      });
+      if (matched) delete env[key];
+    }
+  }
+  env.CLI_ORCHESTRATOR_DEPTH = String(CURRENT_DEPTH + 1);
+  env.CLI_ORCHESTRATOR_PARENT = providerId;
+  return env;
+}
 
 let hostProvider = process.env.CLI_ORCHESTRATOR_HOST
   ? String(process.env.CLI_ORCHESTRATOR_HOST).trim().toLowerCase()
@@ -245,6 +301,7 @@ async function ensureGitWorktree(baseCwd, worktreeName, { linkDeps = true, copyE
 
 async function cleanupWorktree(params) {
   const baseCwd = params.cwd ? path.resolve(String(params.cwd)) : process.cwd();
+  assertAllowedWorkspace(baseCwd);
   const worktreeName = String(params.worktree || "").trim();
   if (!worktreeName) throw new Error("'worktree' is required.");
 
@@ -268,13 +325,30 @@ async function cleanupWorktree(params) {
 
   let removedWorktree = false;
   if (fs.existsSync(wtPath)) {
+    // Check for uncommitted changes before deleting unless force=true
+    if (params.force !== true) {
+      const { stdout: dirty } = await execCmd("git", ["status", "--porcelain"], {
+        cwd: wtPath,
+        timeoutMs: 10000,
+      });
+      if (dirty) {
+        const preview = dirty.split(/\r?\n/).slice(0, 5).join(", ");
+        throw new Error(
+          `Refusing to remove dirty worktree '${safeName}': uncommitted changes detected (${preview}). Commit/merge first or pass force=true to discard.`
+        );
+      }
+    }
+
     for (const dirName of ["node_modules", ".venv"]) {
       const dst = path.join(wtPath, dirName);
       try {
         if (fs.lstatSync(dst).isSymbolicLink()) fs.unlinkSync(dst);
       } catch {}
     }
-    await execCmd("git", ["worktree", "remove", "--force", wtPath], { cwd: topLevel, timeoutMs: 15000 });
+    const rmArgs = ["worktree", "remove"];
+    if (params.force === true) rmArgs.push("--force");
+    rmArgs.push(wtPath);
+    await execCmd("git", rmArgs, { cwd: topLevel, timeoutMs: 15000 });
     removedWorktree = true;
   }
 
@@ -429,11 +503,7 @@ async function launchTaskExecution(task) {
 
   const child = spawn(spec.command, spec.args, {
     cwd: task.cwd,
-    env: {
-      ...process.env,
-      CLI_ORCHESTRATOR_DEPTH: String(CURRENT_DEPTH + 1),
-      CLI_ORCHESTRATOR_PARENT: adapter.id,
-    },
+    env: buildWorkerEnv(adapter.id),
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
     detached: process.platform !== "win32",
@@ -551,6 +621,7 @@ async function startTask(params) {
   if (!fs.existsSync(cwd)) {
     throw new Error(`Working directory does not exist: ${cwd}`);
   }
+  assertAllowedWorkspace(cwd);
 
   const id = `wk_${crypto.randomBytes(4).toString("hex")}`;
   const requestedWorktree = params.worktree ? String(params.worktree).trim() : null;
@@ -1169,13 +1240,14 @@ const TOOLS = [
   },
   {
     name: "worker_cleanup_worktree",
-    description: "Safely remove a temporary git worktree (blocked if an active task still holds its lock).",
+    description: "Safely remove a temporary git worktree (blocked if an active task still holds its lock or if uncommitted changes exist unless force=true).",
     inputSchema: {
       type: "object",
       required: ["worktree"],
       properties: {
         worktree: { type: "string" },
         cwd: { type: "string" },
+        force: { type: "boolean", description: "Discard uncommitted changes inside the worktree (default false).", default: false },
         delete_branch: { type: "boolean", default: false },
       },
     },
