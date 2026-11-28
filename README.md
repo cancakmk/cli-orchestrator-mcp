@@ -252,7 +252,7 @@ For deeper customization, you can also copy [`skills/cli-orchestrator-lead/SKILL
 
 ## Security, Reliability & Recursion Guard
 
-- **Zero credentials stored & secret isolation:** Uses only your locally authenticated CLI sessions. New git worktrees link `node_modules`/`.venv` by default but **never copy `.env` files** unless `copy_env: true` is explicitly passed. Strip sensitive host variables from child processes via `CLI_ORCHESTRATOR_STRIP_ENV`.
+- **Zero credentials stored & secret isolation:** Uses only your locally authenticated CLI sessions. New git worktrees link `node_modules`/`.venv` by default but **never copy `.env` files** unless `copy_env: true` is explicitly passed. Control child environment exposure with **strict allowlist mode** (`CLI_ORCHESTRATOR_ALLOW_ENV`) or denylist filtering (`CLI_ORCHESTRATOR_STRIP_ENV`).
 - **Workspace allowlist (`CLI_ORCHESTRATOR_ALLOWED_ROOTS`):** Restricts all worker `cwd` and cleanup operations to approved root directories (with `realpath` traversal protection).
 - **Safe worktree lifecycle & locking:** Prevents two active workers from mutating the same `worktree` simultaneously, blocks `worker_cleanup_worktree` while a task owns it, and refuses to delete worktrees with uncommitted changes unless `force: true` is passed.
 - **Process-tree termination & hard timeouts:** Kills full process trees on both Windows (`taskkill /T /F`) and POSIX (`detached: true` + `process.kill(-pid)`), with configurable `timeout_seconds` (default `300s`, status `timed_out`) and graceful `SIGINT`/`SIGTERM` shutdown.
