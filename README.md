@@ -1,6 +1,6 @@
 # cli-orchestrator-mcp
 
-[![Version](https://img.shields.io/badge/Version-2.1.0-blue.svg)](package.json)
+[![Version](https://img.shields.io/badge/Version-2.2.0-blue.svg)](package.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D18-339933.svg)](https://nodejs.org/)
 [![Dependencies](https://img.shields.io/badge/Dependencies-0-brightgreen.svg)](#)
@@ -209,14 +209,19 @@ Copy [`skills/cli-orchestrator-lead/SKILL.md`](skills/cli-orchestrator-lead/SKIL
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `CLI_ORCHESTRATOR_TASKS_DIR` | `~/.cli-orchestrator-mcp/tasks` | Directory where task JSON snapshots are persisted (falls back to `os.tmpdir()`). |
+| `CLI_ORCHESTRATOR_EXCLUDE` | *(none)* | Comma-separated provider IDs to disable (e.g. `claude-code,aider`). |
+| `CLI_ORCHESTRATOR_HOST` | Auto-detected | Optional explicit host client ID override for the self-invocation guard. |
+| `CLI_ORCHESTRATOR_MAX_DEPTH` | `1` | Maximum nesting depth (`CLI_ORCHESTRATOR_DEPTH`) before recursion is blocked. |
 | `OPENCODE_BIN`, `AGY_BIN`, `CLAUDE_BIN`, `GEMINI_BIN`, `CODEX_BIN`, `CURSOR_BIN`, `AIDER_BIN` | Auto-detected | Optional explicit binary path override per CLI provider. |
 | `BENCH_MODEL` | `opencode-go/deepseek-v4.1-flash` | Model used by `npm run bench` for OpenCode runs. |
 
-## Security & Privacy
+## Security, Privacy & Recursion Guard (v2.2)
 
 - **Zero credentials stored:** Uses only your locally authenticated CLI sessions.
 - **Safe by default:** `auto_approve` defaults to `false` (read-only / plan mode across supported CLIs).
-- **Hub-and-Spoke isolation:** Workers do not recursively invoke each other; the single Lead IDE reviews diffs and merges.
+- **Automatic Self-Invocation Guard:** Detects the host MCP client (`clientInfo.name` on `initialize`, e.g., `claude-code` or `antigravity`), marks `is_host_client: true` in `worker_list_providers`, and blocks calling the same CLI unless `allow_self: true` is explicitly passed.
+- **Hard Recursion Guard (`CLI_ORCHESTRATOR_DEPTH`):** Every spawned worker receives `CLI_ORCHESTRATOR_DEPTH = depth + 1`. If a worker attempts to invoke this MCP server recursively, execution is rejected immediately.
+- **Manual Exclusion (`CLI_ORCHESTRATOR_EXCLUDE`):** Disable any provider completely via environment variable.
 
 ## License
 

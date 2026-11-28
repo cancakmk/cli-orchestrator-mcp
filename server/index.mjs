@@ -20,8 +20,34 @@ import { execCmd } from "./adapters/utils.mjs";
 
 const SERVER_INFO = {
   name: "cli-orchestrator-mcp",
-  version: "2.1.0",
+  version: "2.2.0",
 };
+
+const CURRENT_DEPTH = Math.max(0, Number(process.env.CLI_ORCHESTRATOR_DEPTH || 0) || 0);
+const MAX_DEPTH = Math.max(1, Number(process.env.CLI_ORCHESTRATOR_MAX_DEPTH || 1) || 1);
+const EXCLUDED_PROVIDERS = new Set(
+  String(process.env.CLI_ORCHESTRATOR_EXCLUDE || "")
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean)
+);
+
+let hostProvider = process.env.CLI_ORCHESTRATOR_HOST
+  ? String(process.env.CLI_ORCHESTRATOR_HOST).trim().toLowerCase()
+  : null;
+
+function detectHostProvider(clientName) {
+  const n = String(clientName || "").trim().toLowerCase();
+  if (!n) return null;
+  if (n.includes("claude")) return "claude-code";
+  if (n.includes("antigravity") || n === "agy") return "antigravity";
+  if (n.includes("opencode")) return "opencode";
+  if (n.includes("cursor")) return "cursor";
+  if (n.includes("gemini-cli")) return "gemini-cli";
+  if (n.includes("codex")) return "codex";
+  if (n.includes("aider")) return "aider";
+  return null;
+}
 
 function resolveTasksDir() {
   const candidates = [
@@ -254,11 +280,29 @@ async function cleanupWorktree(params) {
 }
 
 async function startTask(params) {
+  if (CURRENT_DEPTH >= MAX_DEPTH) {
+    throw new Error(
+      `Recursion blocked: CLI_ORCHESTRATOR_DEPTH (${CURRENT_DEPTH}) >= max depth (${MAX_DEPTH}). Nested workers cannot spawn further workers.`
+    );
+  }
+
   const provider = String(params.provider || "").trim();
   if (!provider) {
     throw new Error("'provider' is required. Call worker_list_providers to see installed CLIs.");
   }
   const adapter = getAdapter(provider);
+
+  if (EXCLUDED_PROVIDERS.has(adapter.id)) {
+    throw new Error(
+      `Provider '${adapter.id}' is disabled via CLI_ORCHESTRATOR_EXCLUDE.`
+    );
+  }
+
+  if (hostProvider && adapter.id === hostProvider && params.allow_self !== true) {
+    throw new Error(
+      `Self-invocation blocked: host MCP client is '${hostProvider}'. Use a different worker provider, or pass allow_self=true to override intentionally.`
+    );
+  }
 
   const prompt = String(params.prompt || "").trim();
   if (!prompt) throw new Error("'prompt' is required.");
@@ -302,6 +346,11 @@ async function startTask(params) {
   const id = `wk_${crypto.randomBytes(4).toString("hex")}`;
   const child = spawn(spec.command, spec.args, {
     cwd,
+    env: {
+      ...process.env,
+      CLI_ORCHESTRATOR_DEPTH: String(CURRENT_DEPTH + 1),
+      CLI_ORCHESTRATOR_PARENT: adapter.id,
+    },
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
   });
@@ -532,6 +581,11 @@ const TOOLS = [
           description: "Allow the worker to edit files / run commands without interactive prompts. Keep false for read-only analysis.",
           default: false,
         },
+        allow_self: {
+          type: "boolean",
+          description: "Override the self-invocation guard when the target provider matches the host MCP client (default false).",
+          default: false,
+        },
         wait_seconds: { type: "number", description: "Optional seconds (0-60) to wait before returning. Use 0 for parallel fan-out.", default: 0 },
         max_output_chars: {
           type: "number",
@@ -645,6 +699,9 @@ async function handleRequest(msg) {
 
   try {
     if (method === "initialize") {
+      if (!hostProvider && params?.clientInfo?.name) {
+        hostProvider = detectHostProvider(params.clientInfo.name);
+      }
       // Proactive non-blocking warm-up of installed daemons so first task has zero cold-start
       warmUpInstalledDaemons();
       sendResult(id, {
@@ -668,9 +725,25 @@ async function handleRequest(msg) {
       let data;
 
       switch (toolName) {
-        case "worker_list_providers":
-          data = { providers: listProviders(Boolean(args.refresh)) };
+        case "worker_list_providers": {
+          const providers = listProviders(Boolean(args.refresh)).map((p) => {
+            const isHost = hostProvider === p.provider;
+            const excluded = EXCLUDED_PROVIDERS.has(p.provider);
+            return {
+              ...p,
+              is_host_client: isHost,
+              excluded,
+              available_as_worker: p.installed && !isHost && !excluded,
+            };
+          });
+          data = {
+            host_provider: hostProvider,
+            recursion_depth: CURRENT_DEPTH,
+            max_depth: MAX_DEPTH,
+            providers,
+          };
           break;
+        }
         case "worker_service_status": {
           const adapter = getAdapter(args.provider);
           if (typeof adapter.checkService === "function") {

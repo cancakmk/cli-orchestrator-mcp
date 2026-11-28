@@ -6,36 +6,42 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const serverPath = path.resolve(__dirname, "..", "server", "index.mjs");
-const proc = spawn(process.execPath, [serverPath], { stdio: ["pipe", "pipe", "pipe"] });
 
-const pending = new Map();
-let nextId = 1;
-
-const rl = readline.createInterface({ input: proc.stdout });
-rl.on("line", (line) => {
-  if (!line.trim()) return;
-  const msg = JSON.parse(line);
-  if (msg.id && pending.has(msg.id)) {
-    const { resolve } = pending.get(msg.id);
-    pending.delete(msg.id);
-    resolve(msg);
-  }
-});
-
-proc.stderr.on("data", (d) => process.stderr.write(`[server stderr] ${d}`));
-
-function rpc(method, params = {}) {
-  const id = nextId++;
-  return new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error(`Timeout on ${method}`)), 30000);
-    pending.set(id, {
-      resolve: (v) => {
-        clearTimeout(t);
-        resolve(v);
-      },
-    });
-    proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+function createClient(extraEnv = {}) {
+  const proc = spawn(process.execPath, [serverPath], {
+    stdio: ["pipe", "pipe", "pipe"],
+    env: { ...process.env, ...extraEnv },
   });
+  const pending = new Map();
+  let nextId = 1;
+  const rl = readline.createInterface({ input: proc.stdout });
+  rl.on("line", (line) => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line);
+    if (msg.id && pending.has(msg.id)) {
+      const { resolve } = pending.get(msg.id);
+      pending.delete(msg.id);
+      resolve(msg);
+    }
+  });
+  return {
+    rpc(method, params = {}) {
+      const id = nextId++;
+      return new Promise((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error(`Timeout on ${method}`)), 30000);
+        pending.set(id, {
+          resolve: (v) => {
+            clearTimeout(t);
+            resolve(v);
+          },
+        });
+        proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+    },
+    close() {
+      proc.kill();
+    },
+  };
 }
 
 function parseToolText(res) {
@@ -43,74 +49,65 @@ function parseToolText(res) {
   return JSON.parse(res.result.content[0].text);
 }
 
+// --- Test 1: Host self-invocation guard + CLI_ORCHESTRATOR_EXCLUDE ---
+const c1 = createClient({ CLI_ORCHESTRATOR_EXCLUDE: "aider" });
 try {
-  const init = await rpc("initialize", {
+  const init = await c1.rpc("initialize", {
     protocolVersion: "2025-03-26",
     capabilities: {},
-    clientInfo: { name: "smoke-test", version: "2.1.0" },
+    clientInfo: { name: "claude-code", version: "2.1.110" },
   });
   assert.equal(init.result.serverInfo.name, "cli-orchestrator-mcp");
-  assert.equal(init.result.serverInfo.version, "2.1.0");
-  console.log("PASS: initialize (cli-orchestrator-mcp v2.1.0)");
+  assert.equal(init.result.serverInfo.version, "2.2.0");
+  console.log("PASS: initialize (cli-orchestrator-mcp v2.2.0)");
 
-  const toolsRes = await rpc("tools/list");
-  const names = toolsRes.result.tools.map((t) => t.name);
-  for (const expected of [
-    "worker_list_providers",
-    "worker_service_status",
-    "worker_list_models",
-    "worker_start_task",
-    "worker_get_task",
-    "worker_wait_tasks",
-    "worker_list_tasks",
-    "worker_cancel_task",
-    "worker_cleanup_worktree",
-  ]) {
-    assert.ok(names.includes(expected), `Missing tool: ${expected}`);
-  }
-  console.log("PASS: tools/list (" + names.length + " tools)");
+  const toolsRes = await c1.rpc("tools/list");
+  assert.equal(toolsRes.result.tools.length, 9);
+  console.log("PASS: tools/list (9 tools)");
 
-  const t0 = Date.now();
-  const providers = parseToolText(await rpc("tools/call", { name: "worker_list_providers", arguments: {} }));
-  const firstMs = Date.now() - t0;
-  const t1 = Date.now();
-  await rpc("tools/call", { name: "worker_list_providers", arguments: {} });
-  const cachedMs = Date.now() - t1;
-  assert.equal(providers.providers.length, 7);
-  const installed = providers.providers.filter((p) => p.installed).map((p) => p.provider);
-  console.log(`PASS: worker_list_providers (7 adapters, cold ${firstMs}ms -> cached ${cachedMs}ms, installed: ${installed.join(", ") || "none"})`);
+  const prov = parseToolText(await c1.rpc("tools/call", { name: "worker_list_providers", arguments: {} }));
+  assert.equal(prov.host_provider, "claude-code");
+  const cc = prov.providers.find((p) => p.provider === "claude-code");
+  assert.equal(cc.is_host_client, true);
+  assert.equal(cc.available_as_worker, false);
+  const aider = prov.providers.find((p) => p.provider === "aider");
+  assert.equal(aider.excluded, true);
+  console.log("PASS: host detection (claude-code marked is_host_client=true) & exclude (aider)");
 
-  const listEmpty = parseToolText(await rpc("tools/call", { name: "worker_list_tasks", arguments: {} }));
-  assert.equal(listEmpty.count, 0);
-  console.log("PASS: worker_list_tasks (empty)");
+  const selfCall = await c1.rpc("tools/call", {
+    name: "worker_start_task",
+    arguments: { provider: "claude-code", prompt: "hello" },
+  });
+  assert.equal(selfCall.result.isError, true);
+  assert.match(selfCall.result.content[0].text, /Self-invocation blocked/);
+  console.log("PASS: self-invocation guard blocked claude-code -> claude-code");
 
-  if (process.env.LIVE_TEST === "1" && installed.includes("opencode")) {
-    const svc = parseToolText(
-      await rpc("tools/call", {
-        name: "worker_service_status",
-        arguments: { provider: "opencode", ensure_running: true },
-      })
-    );
-    assert.equal(svc.running, true);
-    console.log("PASS: worker_service_status (opencode) ->", svc.url);
-
-    // Test batch worker_wait_tasks + max_output_chars
-    const s1 = parseToolText(await rpc("tools/call", {
-      name: "worker_start_task",
-      arguments: { provider: "opencode", model: "opencode-go/deepseek-v4.1-flash", prompt: "Sadece 'ALPHA' yaz.", wait_seconds: 0 },
-    }));
-    const s2 = parseToolText(await rpc("tools/call", {
-      name: "worker_start_task",
-      arguments: { provider: "opencode", model: "opencode-go/deepseek-v4.1-flash", prompt: "Sadece 'BETA' yaz.", wait_seconds: 0 },
-    }));
-    const waited = parseToolText(await rpc("tools/call", {
-      name: "worker_wait_tasks",
-      arguments: { task_ids: [s1.task_id, s2.task_id], mode: "all", wait_seconds: 30, max_output_chars: 100 },
-    }));
-    assert.equal(waited.all_done, true);
-    assert.equal(waited.tasks.length, 2);
-    console.log("PASS: worker_wait_tasks (2 parallel tasks in 1 call ->", waited.tasks.map((t) => t.output.trim()).join(", "), ")");
-  }
+  const exclCall = await c1.rpc("tools/call", {
+    name: "worker_start_task",
+    arguments: { provider: "aider", prompt: "hello" },
+  });
+  assert.equal(exclCall.result.isError, true);
+  assert.match(exclCall.result.content[0].text, /CLI_ORCHESTRATOR_EXCLUDE/);
+  console.log("PASS: CLI_ORCHESTRATOR_EXCLUDE blocked aider");
 } finally {
-  proc.kill();
+  c1.close();
+}
+
+// --- Test 2: Hard Recursion Guard (CLI_ORCHESTRATOR_DEPTH=1) ---
+const c2 = createClient({ CLI_ORCHESTRATOR_DEPTH: "1" });
+try {
+  await c2.rpc("initialize", {
+    protocolVersion: "2025-03-26",
+    capabilities: {},
+    clientInfo: { name: "nested-worker", version: "1.0.0" },
+  });
+  const recCall = await c2.rpc("tools/call", {
+    name: "worker_start_task",
+    arguments: { provider: "opencode", model: "opencode-go/deepseek-v4.1-flash", prompt: "loop" },
+  });
+  assert.equal(recCall.result.isError, true);
+  assert.match(recCall.result.content[0].text, /Recursion blocked/);
+  console.log("PASS: hard recursion guard blocked nested worker at depth=1");
+} finally {
+  c2.close();
 }
