@@ -47,39 +47,49 @@ try {
   const init = await rpc("initialize", {
     protocolVersion: "2025-03-26",
     capabilities: {},
-    clientInfo: { name: "smoke-test", version: "1.0.0" },
+    clientInfo: { name: "smoke-test", version: "2.0.0" },
   });
   assert.equal(init.result.serverInfo.name, "opencode-workers-mcp");
-  console.log("PASS: initialize");
+  assert.equal(init.result.serverInfo.version, "2.0.0");
+  console.log("PASS: initialize (v2.0.0)");
 
   const toolsRes = await rpc("tools/list");
   const names = toolsRes.result.tools.map((t) => t.name);
   for (const expected of [
+    "worker_list_providers",
+    "worker_list_models",
+    "worker_start_task",
+    "worker_get_task",
+    "worker_list_tasks",
+    "worker_cancel_task",
     "opencode_service_status",
-    "opencode_list_models",
-    "opencode_start_task",
-    "opencode_get_task",
-    "opencode_list_tasks",
-    "opencode_cancel_task",
   ]) {
     assert.ok(names.includes(expected), `Missing tool: ${expected}`);
   }
   console.log("PASS: tools/list (" + names.length + " tools)");
 
+  const providers = parseToolText(await rpc("tools/call", { name: "worker_list_providers", arguments: {} }));
+  assert.equal(providers.providers.length, 7);
+  const installed = providers.providers.filter((p) => p.installed).map((p) => p.provider);
+  console.log("PASS: worker_list_providers (7 adapters, installed:", installed.join(", ") || "none", ")");
+
+  // Backwards-compatible alias check
   const listEmpty = parseToolText(await rpc("tools/call", { name: "opencode_list_tasks", arguments: {} }));
   assert.equal(listEmpty.count, 0);
-  console.log("PASS: opencode_list_tasks (empty)");
+  console.log("PASS: backwards-compatible opencode_list_tasks alias");
 
-  if (process.env.LIVE_TEST === "1") {
+  if (process.env.LIVE_TEST === "1" && installed.includes("opencode")) {
     const svc = parseToolText(
       await rpc("tools/call", { name: "opencode_service_status", arguments: { ensure_running: true } })
     );
     assert.equal(svc.running, true);
     console.log("PASS: opencode_service_status ->", svc.url);
 
-    const models = parseToolText(await rpc("tools/call", { name: "opencode_list_models", arguments: {} }));
-    assert.ok(models.total > 0, "Expected at least 1 model from opencode");
-    console.log("PASS: opencode_list_models ->", models.total, "models");
+    const models = parseToolText(
+      await rpc("tools/call", { name: "worker_list_models", arguments: { provider: "opencode" } })
+    );
+    assert.ok(models.total > 0);
+    console.log("PASS: worker_list_models (opencode) ->", models.total, "models");
   }
 } finally {
   proc.kill();

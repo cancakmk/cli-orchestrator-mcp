@@ -1,116 +1,105 @@
-# opencode-workers-mcp
+# opencode-workers-mcp (v2.0 — Universal Multi-CLI Workers)
 
+[![Version](https://img.shields.io/badge/Version-2.0.0-blue.svg)](package.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D18-339933.svg)](https://nodejs.org/)
 [![Dependencies](https://img.shields.io/badge/Dependencies-0-brightgreen.svg)](#)
 [![Protocol](https://img.shields.io/badge/Protocol-MCP%20(stdio)-purple.svg)](https://modelcontextprotocol.io/)
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](#)
 
-**Let your primary AI IDE lead, while the models in your local [OpenCode CLI](https://opencode.ai) subscription execute the work in parallel.**
+**Let ANY MCP-compatible AI IDE act as the Lead, and orchestrate MULTIPLE local AI CLI coding agents in parallel.**
 
-`opencode-workers-mcp` is a **zero-dependency, asynchronous task-based MCP server** (bundled with a Lead orchestration `SKILL.md`) that turns your local OpenCode CLI models into fast, non-blocking, stateful worker agents—usable from **Antigravity**, **Claude Code**, **Cursor**, **VS Code (Copilot)**, **Windsurf**, **Cline / Roo Code**, **Zed**, or any standard stdio MCP client.
+`opencode-workers-mcp` v2.0 is a **zero-dependency, asynchronous task-based MCP server** with a pluggable adapter architecture. Any IDE (**Antigravity, Claude Code, Cursor, VS Code, Windsurf, Cline / Roo Code, Zed**) can simultaneously dispatch tasks across **7 major local CLI agents** (**OpenCode, Antigravity CLI, Claude Code, Gemini CLI, OpenAI Codex, Cursor Agent CLI, and Aider**) with automatic `git worktree` isolation and stateful `session_id` continuation.
 
-[Architecture](#architecture) • [Benchmarks](#benchmarks-direct-cli-vs-opencode-workers-mcp) • [Tools](#mcp-tool-reference) • [IDE Setup](#ide-setup) • [Lead Skill](#lead-orchestration-skill-skills-over-mcp) • [Security](#security--privacy)
+[Architecture](#architecture) • [Supported CLIs](#supported-cli-workers-7-adapters) • [Benchmarks](#benchmarks-direct-cli-vs-multi-cli-mcp) • [Tools](#mcp-tool-reference) • [IDE Setup](#ide-setup) • [Lead Skill](#lead-orchestration-skill)
 
 ---
 
-## Architecture
-
-Inspired by the **Skills over MCP + Async Tasks + Safety Gate** orchestration pattern:
+## Architecture (Hub-and-Spoke Multi-IDE Control)
 
 ```mermaid
 flowchart LR
-    Lead["Lead Agent / IDE\n(Antigravity, Claude Code, Cursor, VS Code)"]
-    MCP["opencode-workers-mcp\n(Zero-dep Node.js stdio MCP)"]
-    Svc["Warm opencode service\n(Background Daemon)"]
-    W1["Worker 1\n(worktree: feat-api)"]
-    W2["Worker 2\n(worktree: feat-ui)"]
-    W3["Worker 3\n(read-only code review)"]
+    Lead["Any Lead IDE\n(Antigravity / Cursor / Claude Code / VS Code / Windsurf)"]
+    MCP["opencode-workers-mcp v2.0\n(Async Task Registry + Git Worktree Manager)"]
+    OC["OpenCode CLI\n(warm service daemon)"]
+    AGY["Antigravity CLI (agy)\n(isolated worktree)"]
+    CC["Claude Code CLI\n(isolated worktree)"]
+    OTH["Gemini / Codex / Cursor / Aider\n(isolated worktree)"]
 
-    Lead <-->|"JSON-RPC 2.0 (stdio)\n~27 ms async dispatch"| MCP
-    MCP -->|"ensure_running + task registry"| Svc
-    Svc --> W1
-    Svc --> W2
-    Svc --> W3
+    Lead <-->|"JSON-RPC 2.0 (stdio)\n~25 ms async dispatch"| MCP
+    MCP --> OC
+    MCP --> AGY
+    MCP --> CC
+    MCP --> OTH
 ```
 
-### Why Use This Instead of Raw Shell `opencode run`?
-
-| Capability | Raw Shell `opencode run` | `opencode-workers-mcp` |
-| :--- | :--- | :--- |
-| **Execution model** | Synchronous — blocks the Lead until completion | **Async Tasks** — returns `task_id` in ~10 ms |
-| **Parallelism** | Sequential unless manually scripted per OS | **Native fan-out** across multiple workers & `worktree`s |
-| **Cold-start overhead** | High with `--standalone` (~3.8s+ per call) | **Auto-warmed** `opencode service` daemon |
-| **Output parsing** | Fragile shell quoting & raw NDJSON parsing | **Structured JSON** (`output`, `session_id`, `tokens`, `tool_events`) |
-| **Windows reliability** | Prone to non-TTY `stdin` hangs & cmd escaping | **Direct binary spawn** with closed `stdin` (no shell wrapper) |
-| **Multi-turn revisions** | Manual session ID extraction | **First-class `session_id`** continuation with ~96% prompt cache hits |
+- **1 Lead → N Different Workers:** Combine subscriptions on one machine (e.g., fast UI/boilerplate on OpenCode, deep architecture on Claude Code, second-opinion review on Antigravity or Gemini CLI) in a single parallel wave.
+- **Universal `git worktree` Isolation:** OpenCode uses native `--worktree`; for all other CLIs, the MCP server automatically creates and manages isolated git worktrees so concurrent edits never collide.
+- **Backwards Compatible:** Legacy `opencode_*` tool names remain supported alongside the new universal `worker_*` tools.
 
 ---
 
-## Benchmarks: Direct CLI vs `opencode-workers-mcp`
+## Supported CLI Workers (7 Adapters)
 
-All benchmarks were executed live on a real OpenCode subscription using the reproducible script in [`benchmarks/run.mjs`](benchmarks/run.mjs) (raw JSON output saved in [`benchmarks/latest-results.json`](benchmarks/latest-results.json)).
+Call `worker_list_providers` to auto-detect which CLIs are installed on your machine:
+
+| Provider ID | CLI Tool | Session Resume | Model List | Worktree Isolation | Env Override |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| `opencode` | **OpenCode CLI** (`opencode`) | `--session` | `opencode models` | Native `--worktree` | `OPENCODE_BIN` |
+| `antigravity` | **Antigravity CLI** (`agy`) | `--conversation` | `agy models` | Auto git worktree | `AGY_BIN` |
+| `claude-code` | **Claude Code CLI** (`claude`) | `--resume` | Hint/alias | Auto git worktree | `CLAUDE_BIN` |
+| `gemini-cli` | **Gemini CLI** (`gemini`) | `--resume` | Hint/alias | Auto git worktree | `GEMINI_BIN` |
+| `codex` | **OpenAI Codex CLI** (`codex`) | Thread ID | Hint/alias | Auto git worktree | `CODEX_BIN` |
+| `cursor` | **Cursor Agent CLI** (`cursor-agent` / `agent`) | `--resume` | Hint/alias | Auto git worktree | `CURSOR_BIN` |
+| `aider` | **Aider CLI** (`aider`) | — | Hint/alias | Auto git worktree | `AIDER_BIN` |
+
+---
+
+## Benchmarks: Direct CLI vs Multi-CLI MCP
+
+Measured live using `npm run bench` ([`benchmarks/run.mjs`](benchmarks/run.mjs) • raw data in [`benchmarks/latest-results.json`](benchmarks/latest-results.json)).
 
 ### Test Environment
-- **Platform:** Windows 11 (`win32 x64`)
-- **Runtime:** Node.js `v24.19.0`
-- **OpenCode CLI:** `v2.4.1` (background service on `127.0.0.1`)
-- **Model:** `opencode-go/deepseek-v4.1-flash`
-- **Date:** `2026-11-28`
+- **Platform:** Windows 11 (`win32 x64`) • **Node.js:** `v24.19.0`
+- **Auto-Detected on Machine:** `opencode` (`v2.4.1`), `antigravity` (`agy 1.4.12`), `claude-code` (`2.1.110`), `gemini-cli` (`0.46.0`)
+- **Live-Authenticated Providers Benchmarked:** `opencode` (`opencode-go/deepseek-v4.1-flash`) + `antigravity` (`agy`)
 
-### Summary Results
+### 1. Parallel Fan-Out & Lead Blocking (Same-Provider & Cross-IDE)
 
-| Benchmark Scenario | Direct CLI (`--standalone`) | Direct CLI (warm service) | `opencode-workers-mcp` (Async Tasks) | Measured Gain |
-| :--- | :---: | :---: | :---: | :--- |
-| **1. Single Task Latency** | 3,756 ms | 2,833 ms | **1,673 ms** | **2.24× faster** than cold CLI (**1.69×** vs warm CLI) |
-| **2. 3-Task Fan-Out (Total Wall-Clock)** | 10,914 ms | 4,700 ms | **1,997 ms** | **5.47× faster** than cold CLI (**2.35×** vs warm sequential) |
-| **3. Lead Blocking Time (Dispatch 3 Tasks)** | 10,914 ms | 4,700 ms | **27 ms** | **404× less blocking** (non-blocking async dispatch) |
-| **4. Multi-Turn Revision (`session_id`)** | — | — | **1,130 ms** | **7,552 cached** vs **294 new** input tokens (**96.2% cache hit**) |
-
-### Visual Comparison (3-Task Fan-Out Wall-Clock Time)
+| Benchmark Scenario | Direct CLI (Cold / Seq) | Direct CLI (Warm / Seq) | `opencode-workers-mcp` (Async Parallel) | Lead Blocking (Dispatch) | Measured Speedup |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **OpenCode: 3-Task Fan-Out** | 12,063 ms | 5,762 ms | **2,013 ms** | **135 ms** | **5.99×** vs cold / **2.86×** vs warm seq |
+| **Cross-IDE: 2× OpenCode + 1× Antigravity** | — | 27,975 ms | **9,558 ms** | **25 ms** | **2.93× faster** (**1,119×** less Lead blocking) |
 
 ```text
-Direct CLI (--standalone, seq)  ████████████████████████████████████████  10,914 ms
-Direct CLI (warm service, seq)  █████████████████                          4,700 ms
-opencode-workers-mcp (parallel) ███████                                    1,997 ms  (5.47x faster)
-Lead dispatch blocking time     ▏                                             27 ms  (non-blocking)
+Cross-IDE (2x OpenCode + 1x Antigravity):
+  Direct CLIs (sequential)       ████████████████████████████████████████  27,975 ms
+  MCP Parallel (all 3 at once)   ██████████████                             9,558 ms  (2.93x faster)
+  └─ OpenCode Worker #1          ██                                         1,175 ms
+  └─ OpenCode Worker #2          ██                                         1,319 ms
+  └─ Antigravity Worker #3       ██████████████                             9,532 ms
+  Lead dispatch blocking time    ▏                                             25 ms  (non-blocking)
 ```
 
-### Detailed Analysis: Where the Gains Come From
+### 2. Single-Task & Multi-Turn Session Continuation
 
-1. **Eliminating Cold-Start Overhead (`3,756 ms` → `1,673 ms`):**
-   Running `opencode run --standalone` boots and tears down a private server on every single invocation. `opencode-workers-mcp` checks and caches `opencode service` health (starting it once automatically if stopped), cutting single-task latency by **55%**.
+| Provider | Single Task (Direct CLI) | Single Task (MCP) | Session Turn 1 | Session Turn 2 (`session_id`) | Turn 2 Prompt Cache Hit |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **OpenCode** (`deepseek-v4.1-flash`) | 3,547 ms (cold) / 1,409 ms (warm) | 2,291 ms | 1,772 ms | **1,208 ms** | **7,552 cached** vs 148 new (**98.1% hit**) |
+| **Antigravity** (`agy` default model) | 33,145 ms | 13,073 ms | 9,120 ms | **6,745 ms** | **10,048 cached** tokens |
 
-2. **Non-Blocking Lead Orchestration (`10,914 ms` → `27 ms` dispatch):**
-   With `opencode_start_task(..., wait_seconds: 0)`, dispatching three independent worker tasks blocks the Lead agent for only **27 ms total** (~9 ms per worker). While workers run in the background, the Lead can continue planning, reading files, or inspecting diffs—and never hits single-tool-call timeouts on long coding jobs.
+### Key Takeaways
+1. **Cross-IDE parallelism hides slow workers:** In the `2× OpenCode + 1× Antigravity` test, both OpenCode workers completed in `~1.2s` *while* Antigravity was still reasoning (`9.5s`), reducing total wall-clock time from `27.98s` to `9.56s` (**2.93× faster**) while blocking the Lead for only **25 ms**.
+2. **Same-provider scaling is nearly 6× faster than cold CLI:** `12,063 ms` (`--standalone` sequential) drops to `2,013 ms` via warm-service async MCP (**5.99×**).
+3. **Stateful revisions stay fast across providers:** Both OpenCode (`--session`) and Antigravity (`--conversation`) preserved context accurately (`17 × 3 = 51`, `12 × 4 = 48`) with massive prompt-cache reuse (`98.1%` on OpenCode).
 
-3. **Near-Linear Parallel Scaling (`4,700 ms` → `1,997 ms`):**
-   Even when the OpenCode background service is already warm, running three tasks sequentially via CLI takes `4,700 ms`. Fanning them out concurrently through MCP finishes all three in `1,997 ms`—nearly the same wall-clock time as a single task.
-
-4. **Stateful Iteration & Prompt Cache Efficiency (`1,130 ms`, 96.2% cache hit):**
-   Passing the returned `session_id` into a follow-up `opencode_start_task` preserves the worker's full conversation state. In Benchmark 3:
-   - **Turn 1:** `2,879 ms` (initialized context)
-   - **Turn 2 (same `session_id`):** `1,130 ms` (**2.55× faster**), reading **7,552 cached input tokens** and only **294 uncached input tokens**.
-
-> **Benchmark Caveats & Transparency:**
-> - Short deterministic prompts intentionally isolate **orchestration, process startup, and dispatch overhead**. On real multi-file coding tasks (30–180 seconds each), parallel fan-out and timeout avoidance provide an even larger practical win.
-> - OpenCode loads its full coding-agent system prompt (~4.8k input tokens on Turn 1, heavily cached on subsequent turns). This makes `opencode-workers-mcp` ideal for **agentic coding, refactoring, code review, and multi-step research**, rather than trivial single-word completions.
-
-### Reproduce the Benchmarks
+### Reproduce on Your Machine
 
 ```bash
 npm run bench
-
-# Or benchmark any other model in your OpenCode subscription:
+# Or target a specific OpenCode model:
 BENCH_MODEL=opencode/claude-fable-5-2 npm run bench
 ```
-
----
-
-## Prerequisites
-
-- **Node.js 18+** (uses only built-in `node:*` modules — zero `npm install` needed)
-- **OpenCode CLI** installed and authenticated (`opencode auth list` / `opencode models`)
 
 ---
 
@@ -118,62 +107,41 @@ BENCH_MODEL=opencode/claude-fable-5-2 npm run bench
 
 | Tool | Description | Key Parameters |
 | :--- | :--- | :--- |
-| `opencode_service_status` | Checks whether the local `opencode service` daemon is running. | `ensure_running?: boolean` |
-| `opencode_list_models` | Lists available models from `opencode models` (cached 60s). | `filter?: string`, `refresh?: boolean` |
-| `opencode_start_task` | Starts an async OpenCode worker task and returns `task_id`. | `prompt`, `model`, `cwd?`, `session_id?`, `worktree?`, `auto_approve?`, `archived?`, `wait_seconds?` |
-| `opencode_get_task` | Retrieves task status, output, `session_id`, token usage, and tool events. | `task_id`, `wait_seconds?` (0–30s) |
-| `opencode_list_tasks` | Lists all worker tasks started in the current MCP session. | `status?: "running" \| "completed" \| "failed" \| "cancelled"` |
-| `opencode_cancel_task` | Cleanly terminates a running worker process tree. | `task_id` |
+| `worker_list_providers` | Auto-detects all 7 supported local AI CLIs and capabilities. | *(none)* |
+| `worker_list_models` | Lists available models for a provider (`opencode`, `antigravity`). | `provider?`, `filter?`, `refresh?` |
+| `worker_start_task` | Starts an async worker task on **any** provider; returns `task_id` immediately. | `provider`, `prompt`, `model?`, `cwd?`, `session_id?`, `worktree?`, `auto_approve?`, `wait_seconds?` |
+| `worker_get_task` | Gets status, output, `session_id`, tokens, and tool events. | `task_id`, `wait_seconds?` (0–60s) |
+| `worker_list_tasks` | Lists all worker tasks in the current session. | `provider?`, `status?` |
+| `worker_cancel_task` | Cleanly terminates a running worker process tree. | `task_id` |
+| `opencode_service_status` | Checks/starts the OpenCode warm background daemon. | `ensure_running?` |
 
-### Example Workflow (JSON Payloads)
+### Example: Dispatching Two Different IDEs in Parallel
 
-**1. Fan out a task asynchronously (`opencode_start_task`):**
 ```json
+// Call 1 — OpenCode worker on isolated worktree
 {
-  "prompt": "Review src/auth.ts for race conditions and return a concise checklist.",
-  "model": "opencode/claude-fable-5-2",
-  "cwd": "/path/to/repo",
-  "auto_approve": false,
-  "wait_seconds": 0
+  "tool": "worker_start_task",
+  "arguments": {
+    "provider": "opencode",
+    "model": "opencode-go/deepseek-v4.1-flash",
+    "prompt": "Implement the responsive settings modal in src/components/SettingsModal.tsx",
+    "worktree": "feat-settings-ui",
+    "auto_approve": true,
+    "wait_seconds": 0
+  }
 }
-```
-Returns immediately (~10 ms):
-```json
-{
-  "task_id": "oc_5f160532",
-  "status": "running",
-  "model": "opencode/claude-fable-5-2"
-}
-```
 
-**2. Collect the result (`opencode_get_task`):**
-```json
+// Call 2 — Claude Code or Antigravity worker on another worktree (same turn!)
 {
-  "task_id": "oc_5f160532",
-  "wait_seconds": 25
-}
-```
-Returns structured output + `session_id` + token metrics:
-```json
-{
-  "task_id": "oc_5f160532",
-  "status": "completed",
-  "session_id": "ses_dde8c6432ffef93UhQeXdYOt34",
-  "elapsed_ms": 1673,
-  "tokens": { "input": 4798, "output": 142, "cache": { "read": 2816, "write": 0 } },
-  "tool_events": [{ "tool": "read", "status": "completed" }],
-  "output": "..."
-}
-```
-
-**3. Send review feedback to the same worker (`opencode_start_task` with `session_id`):**
-```json
-{
-  "prompt": "Fix item #2 and add a unit test in tests/auth.test.ts.",
-  "model": "opencode/claude-fable-5-2",
-  "session_id": "ses_dde8c6432ffef93UhQeXdYOt34",
-  "worktree": "fix-auth-race",
-  "auto_approve": true
+  "tool": "worker_start_task",
+  "arguments": {
+    "provider": "claude-code",
+    "model": "sonnet",
+    "prompt": "Write integration tests for POST /api/settings in tests/settings.test.ts",
+    "worktree": "feat-settings-tests",
+    "auto_approve": true,
+    "wait_seconds": 0
+  }
 }
 ```
 
@@ -181,13 +149,11 @@ Returns structured output + `session_id` + token metrics:
 
 ## IDE Setup
 
-Clone the repository and run the smoke test:
-
 ```bash
 git clone https://github.com/cancakmk/opencode-workers-mcp.git
 cd opencode-workers-mcp
 npm test
-# Optional live check against your local OpenCode installation:
+# Optional live check against your installed CLIs:
 LIVE_TEST=1 npm test
 ```
 
@@ -225,35 +191,15 @@ Add to `.vscode/mcp.json`:
 
 ---
 
-## Lead Orchestration Skill (Skills over MCP)
+## Lead Orchestration Skill
 
-This repository includes [`skills/opencode-lead/SKILL.md`](skills/opencode-lead/SKILL.md), a portable Agent Skill playbook that teaches your Lead agent:
-
-1. **Plan & decompose** tasks with explicit file paths and acceptance criteria before delegating.
-2. **Route by model tier** — fast/flash models for routine tasks, flagship models for complex architecture and reviews.
-3. **Isolate parallel edits** — always assign distinct `worktree` names when multiple workers modify the same git repository.
-4. **Gate risky actions** — keep `auto_approve: false` for read-only analysis; ask for confirmation before mutating active branches.
-5. **Iterate via `session_id`** — inspect `git diff` and test results as Lead, then send targeted feedback to the same worker session.
-
-Copy `skills/opencode-lead/` into your IDE's skills directory (e.g. `~/.gemini/config/skills/` for Antigravity, `.claude/skills/` for Claude Code, or `.cursor/skills/` for Cursor).
-
----
-
-## Configuration & Environment Variables
-
-| Variable | Default | Description |
-| :--- | :--- | :--- |
-| `OPENCODE_BIN` | Auto-detected | Explicit path to the `opencode` / `opencode.exe` binary. |
-| `OPENCODE_WORKERS_TASKS_DIR` | `~/.opencode-workers-mcp/tasks` | Directory where task JSON snapshots are persisted (falls back to `os.tmpdir()`). |
-| `BENCH_MODEL` | `opencode-go/deepseek-v4.1-flash` | Model used by `npm run bench`. |
-
----
+Copy [`skills/opencode-lead/SKILL.md`](skills/opencode-lead/SKILL.md) into your IDE's skills folder so your Lead agent automatically follows Hub-and-Spoke multi-CLI orchestration rules: provider discovery, model tiering, parallel `worktree` isolation, recursion prevention, and `session_id` iteration.
 
 ## Security & Privacy
 
-- **Zero credentials stored:** Never reads, stores, or transmits API keys. All model calls execute strictly through your locally authenticated `opencode` CLI.
-- **Safe by default:** `auto_approve` defaults to `false` so workers cannot silently execute arbitrary commands or edits unless explicitly enabled.
-- **Clean local state:** Scripted sessions default to `archived: true` so they don't clutter your interactive OpenCode history.
+- **Zero credentials stored:** Uses only your locally authenticated CLI sessions.
+- **Safe by default:** `auto_approve` defaults to `false` (read-only / plan mode across supported CLIs).
+- **Hub-and-Spoke isolation:** Workers do not recursively invoke each other; the single Lead IDE reviews diffs and merges.
 
 ## License
 

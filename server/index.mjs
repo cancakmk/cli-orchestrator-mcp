@@ -1,27 +1,25 @@
 #!/usr/bin/env node
 /**
- * opencode-workers-mcp
+ * opencode-workers-mcp (v2.0.0 — Universal Multi-CLI Async Workers)
  * Zero-dependency Node.js ESM MCP server (JSON-RPC 2.0 over stdio)
  *
- * Implements an async Tasks-first delegation layer over the local OpenCode CLI:
- *   - opencode_service_status
- *   - opencode_list_models
- *   - opencode_start_task
- *   - opencode_get_task
- *   - opencode_list_tasks
- *   - opencode_cancel_task
+ * Lets ANY MCP-compatible AI IDE act as Lead and orchestrate multiple
+ * local CLI coding agents in parallel:
+ *   opencode | antigravity (agy) | claude-code | gemini-cli | codex | cursor | aider
  */
 
-import { spawn, execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
+import { getAdapter, listProviders } from "./adapters/index.mjs";
+import { execCmd } from "./adapters/utils.mjs";
 
 const SERVER_INFO = {
   name: "opencode-workers-mcp",
-  version: "1.0.0",
+  version: "2.0.0",
 };
 
 function resolveTasksDir() {
@@ -35,165 +33,49 @@ function resolveTasksDir() {
     try {
       fs.mkdirSync(dir, { recursive: true });
       return dir;
-    } catch {
-      // Try next candidate
-    }
+    } catch {}
   }
   return null;
 }
 
 const TASKS_DIR = resolveTasksDir();
-
-function resolveOpenCodeBin() {
-  if (process.env.OPENCODE_BIN && fs.existsSync(process.env.OPENCODE_BIN)) {
-    return process.env.OPENCODE_BIN;
-  }
-  if (process.platform === "win32" && process.env.APPDATA) {
-    const candidate = path.join(
-      process.env.APPDATA,
-      "npm",
-      "node_modules",
-      "@opencode",
-      "cli",
-      "bin",
-      "opencode.exe"
-    );
-    if (fs.existsSync(candidate)) {
-      return candidate;
-    }
-  }
-  return process.platform === "win32" ? "opencode.exe" : "opencode";
-}
-
-const OPENCODE_BIN = resolveOpenCodeBin();
-
-function execOpenCode(args, timeoutMs = 15000) {
-  return new Promise((resolve, reject) => {
-    execFile(
-      OPENCODE_BIN,
-      args,
-      {
-        timeout: timeoutMs,
-        windowsHide: true,
-        maxBuffer: 4 * 1024 * 1024,
-      },
-      (err, stdout, stderr) => {
-        if (err) {
-          reject(new Error(`${err.message}\n${stderr || ""}`.trim()));
-          return;
-        }
-        resolve({ stdout: stdout.trim(), stderr: stderr.trim() });
-      }
-    );
-  });
-}
-
-// Service health cache (avoids checking before every single task)
-let lastServiceOkAt = 0;
-let serviceUrlCache = null;
-
-async function checkServiceStatus(ensureRunning = false) {
-  try {
-    const { stdout } = await execOpenCode(["service", "status"], 10000);
-    if (stdout && stdout.toLowerCase() !== "stopped") {
-      lastServiceOkAt = Date.now();
-      serviceUrlCache = stdout;
-      return { running: true, url: stdout };
-    }
-  } catch {
-    // Fall through to start if requested
-  }
-
-  if (!ensureRunning) {
-    return { running: false, url: null };
-  }
-
-  const { stdout } = await execOpenCode(["service", "start"], 20000);
-  lastServiceOkAt = Date.now();
-  serviceUrlCache = stdout;
-  return { running: true, url: stdout, startedNow: true };
-}
-
-async function ensureServiceWarm() {
-  if (Date.now() - lastServiceOkAt < 30_000 && serviceUrlCache) {
-    return serviceUrlCache;
-  }
-  const res = await checkServiceStatus(true);
-  return res.url;
-}
-
-// Model list cache
-let modelsCache = { at: 0, list: [] };
-
-async function listModels(filter = "", refresh = false) {
-  if (refresh || Date.now() - modelsCache.at > 60_000 || modelsCache.list.length === 0) {
-    const { stdout } = await execOpenCode(["models"], 15000);
-    modelsCache = {
-      at: Date.now(),
-      list: stdout
-        .split(/\r?\n/)
-        .map((s) => s.trim())
-        .filter(Boolean),
-    };
-  }
-  const q = (filter || "").trim().toLowerCase();
-  const filtered = q
-    ? modelsCache.list.filter((m) => m.toLowerCase().includes(q))
-    : modelsCache.list;
-  return {
-    total: modelsCache.list.length,
-    returned: filtered.length,
-    models: filtered,
-  };
-}
-
-// In-memory task registry
 const tasks = new Map();
 
 function persistTask(task) {
   if (!TASKS_DIR) return;
-  const snapshot = formatTask(task, true);
   try {
     fs.writeFileSync(
       path.join(TASKS_DIR, `${task.id}.json`),
-      JSON.stringify(snapshot, null, 2),
+      JSON.stringify(formatTask(task, true), null, 2),
       "utf8"
     );
-  } catch {
-    // Non-fatal
-  }
+  } catch {}
 }
 
 function formatTask(task, includeRawErrors = false) {
   const now = Date.now();
-  const elapsedMs = (task.finishedAt || now) - task.startedAt;
   const result = {
     task_id: task.id,
+    provider: task.provider,
     status: task.status,
-    model: task.model,
+    model: task.model || null,
     cwd: task.cwd,
     worktree: task.worktree || null,
     session_id: task.sessionId || null,
-    elapsed_ms: elapsedMs,
+    elapsed_ms: (task.finishedAt || now) - task.startedAt,
     tokens: task.tokens,
     cost: task.cost,
     tool_events: task.toolEvents,
     output: task.textParts.join(""),
   };
-  if (task.error) {
-    result.error = task.error;
-  }
-  if (includeRawErrors && task.stderr) {
-    result.stderr = task.stderr;
-  }
+  if (task.error) result.error = task.error;
+  if (includeRawErrors && task.stderr) result.stderr = task.stderr;
   return result;
 }
 
 function waitForTask(task, waitSeconds) {
-  const clamped = Math.max(0, Math.min(30, Number(waitSeconds) || 0));
-  if (clamped <= 0 || task.status !== "running") {
-    return Promise.resolve();
-  }
+  const clamped = Math.max(0, Math.min(60, Number(waitSeconds) || 0));
+  if (clamped <= 0 || task.status !== "running") return Promise.resolve();
   return new Promise((resolve) => {
     let settled = false;
     const onDone = () => {
@@ -212,40 +94,76 @@ function waitForTask(task, waitSeconds) {
   });
 }
 
-async function startTask(params) {
-  const prompt = String(params.prompt || "").trim();
-  const model = String(params.model || "").trim();
-  if (!prompt) throw new Error("'prompt' is required.");
-  if (!model) throw new Error("'model' is required (e.g. 'opencode-go/deepseek-v4.1-flash').");
+async function ensureGitWorktree(baseCwd, worktreeName) {
+  const safeName = worktreeName.replace(/[^a-zA-Z0-9._-]/g, "-");
+  const { stdout: topLevel } = await execCmd("git", ["rev-parse", "--show-toplevel"], {
+    cwd: baseCwd,
+    timeoutMs: 10000,
+  });
+  const wtRoot = path.join(path.dirname(topLevel), `.worktrees-${path.basename(topLevel)}`);
+  const wtPath = path.join(wtRoot, safeName);
+  if (fs.existsSync(wtPath)) {
+    return wtPath;
+  }
+  fs.mkdirSync(wtRoot, { recursive: true });
+  const branchName = `worker/${safeName}`;
+  try {
+    await execCmd("git", ["worktree", "add", "-b", branchName, wtPath], {
+      cwd: topLevel,
+      timeoutMs: 15000,
+    });
+  } catch {
+    await execCmd("git", ["worktree", "add", wtPath, branchName], {
+      cwd: topLevel,
+      timeoutMs: 15000,
+    });
+  }
+  return wtPath;
+}
 
-  const cwd = params.cwd ? path.resolve(String(params.cwd)) : process.cwd();
+async function startTask(params, defaultProvider = "opencode") {
+  const provider = String(params.provider || defaultProvider).trim();
+  const adapter = getAdapter(provider);
+
+  const prompt = String(params.prompt || "").trim();
+  if (!prompt) throw new Error("'prompt' is required.");
+
+  const model = params.model ? String(params.model).trim() : null;
+  if (adapter.id === "opencode" && !model) {
+    throw new Error("'model' is required for opencode (e.g. 'opencode-go/deepseek-v4.1-flash').");
+  }
+
+  let cwd = params.cwd ? path.resolve(String(params.cwd)) : process.cwd();
   if (!fs.existsSync(cwd)) {
     throw new Error(`Working directory does not exist: ${cwd}`);
   }
 
-  await ensureServiceWarm();
+  const requestedWorktree = params.worktree ? String(params.worktree).trim() : null;
+  let nativeWorktree = null;
+  if (requestedWorktree) {
+    if (adapter.supportsNativeWorktree) {
+      nativeWorktree = requestedWorktree;
+    } else {
+      cwd = await ensureGitWorktree(cwd, requestedWorktree);
+    }
+  }
 
-  const id = `oc_${crypto.randomBytes(4).toString("hex")}`;
-  const args = ["run", "--format", "json", "-m", model];
+  if (typeof adapter.beforeRun === "function") {
+    await adapter.beforeRun();
+  }
 
-  if (params.archived !== false) {
-    args.push("--archived");
-  }
-  if (params.session_id) {
-    args.push("--session", String(params.session_id));
-  }
-  if (params.worktree) {
-    args.push("--worktree", String(params.worktree));
-  }
-  if (params.auto_approve === true) {
-    args.push("--auto");
-  }
-  if (params.title) {
-    args.push("--title", String(params.title));
-  }
-  args.push(prompt);
+  const spec = adapter.buildSpawnSpec({
+    prompt,
+    model,
+    sessionId: params.session_id ? String(params.session_id) : null,
+    worktree: nativeWorktree,
+    autoApprove: params.auto_approve === true,
+    archived: params.archived !== false,
+    title: params.title ? String(params.title) : null,
+  });
 
-  const child = spawn(OPENCODE_BIN, args, {
+  const id = `wk_${crypto.randomBytes(4).toString("hex")}`;
+  const child = spawn(spec.command, spec.args, {
     cwd,
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
@@ -253,10 +171,11 @@ async function startTask(params) {
 
   const task = {
     id,
+    provider: adapter.id,
     status: "running",
     model,
     cwd,
-    worktree: params.worktree ? String(params.worktree) : null,
+    worktree: requestedWorktree,
     promptPreview: prompt.slice(0, 140),
     sessionId: params.session_id ? String(params.session_id) : null,
     startedAt: Date.now(),
@@ -273,34 +192,18 @@ async function startTask(params) {
 
   tasks.set(id, task);
 
-  let stdoutBuf = "";
+  let rawStdout = "";
+  let lineBuf = "";
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk) => {
-    stdoutBuf += chunk;
-    let idx;
-    while ((idx = stdoutBuf.indexOf("\n")) !== -1) {
-      const line = stdoutBuf.slice(0, idx).trim();
-      stdoutBuf = stdoutBuf.slice(idx + 1);
-      if (!line) continue;
-      try {
-        const ev = JSON.parse(line);
-        if (ev.sessionID && !task.sessionId) {
-          task.sessionId = ev.sessionID;
-        }
-        if (ev.type === "text" && ev.part?.text) {
-          task.textParts.push(ev.part.text);
-        } else if (ev.type === "tool_use" || ev.type === "tool" || ev.part?.type === "tool") {
-          const toolName = ev.part?.tool || ev.part?.name || ev.tool || "tool";
-          const toolStatus = ev.part?.state?.status || ev.status || "called";
-          task.toolEvents.push({ tool: toolName, status: toolStatus });
-        } else if (ev.type === "step_finish" && ev.part) {
-          if (ev.part.tokens) task.tokens = ev.part.tokens;
-          if (typeof ev.part.cost === "number") task.cost += ev.part.cost;
-        } else if (ev.type === "error") {
-          task.error = ev.error?.message || JSON.stringify(ev.error || ev);
-        }
-      } catch {
-        // Ignore non-JSON lines
+    rawStdout += chunk;
+    if (typeof adapter.parseStreamLine === "function") {
+      lineBuf += chunk;
+      let idx;
+      while ((idx = lineBuf.indexOf("\n")) !== -1) {
+        const line = lineBuf.slice(0, idx).trim();
+        lineBuf = lineBuf.slice(idx + 1);
+        if (line) adapter.parseStreamLine(line, task);
       }
     }
   });
@@ -314,16 +217,14 @@ async function startTask(params) {
     if (task.status !== "running") return;
     task.status = status;
     task.finishedAt = Date.now();
-    if (errMsg && !task.error) {
-      task.error = errMsg;
-    }
+    if (errMsg && !task.error) task.error = errMsg;
     persistTask(task);
     for (const w of task.waiters) w();
     task.waiters.clear();
   };
 
   child.on("error", (err) => {
-    finish("failed", `Failed to spawn opencode: ${err.message}`);
+    finish("failed", `Failed to spawn ${adapter.id}: ${err.message}`);
   });
 
   child.on("close", (code) => {
@@ -334,12 +235,18 @@ async function startTask(params) {
       task.waiters.clear();
       return;
     }
+    if (typeof adapter.parseStreamLine === "function" && lineBuf.trim()) {
+      adapter.parseStreamLine(lineBuf.trim(), task);
+    }
+    if (typeof adapter.parseFinalStdout === "function") {
+      adapter.parseFinalStdout(rawStdout, task);
+    }
     if (code === 0 && !task.error) {
       finish("completed");
     } else {
       finish(
         "failed",
-        task.error || `opencode exited with code ${code}${task.stderr ? `: ${task.stderr.trim()}` : ""}`
+        task.error || `${adapter.id} exited with code ${code}${task.stderr ? `: ${task.stderr.trim()}` : ""}`
       );
     }
   });
@@ -356,9 +263,7 @@ async function startTask(params) {
 async function getTask(params) {
   const id = String(params.task_id || "").trim();
   const task = tasks.get(id);
-  if (!task) {
-    throw new Error(`Unknown task_id: ${id}`);
-  }
+  if (!task) throw new Error(`Unknown task_id: ${id}`);
   if (params.wait_seconds) {
     await waitForTask(task, params.wait_seconds);
   }
@@ -367,11 +272,14 @@ async function getTask(params) {
 
 function listTasks(params) {
   const statusFilter = params?.status ? String(params.status).trim().toLowerCase() : "";
+  const providerFilter = params?.provider ? String(params.provider).trim().toLowerCase() : "";
   const items = [];
   for (const task of tasks.values()) {
     if (statusFilter && task.status !== statusFilter) continue;
+    if (providerFilter && task.provider !== providerFilter) continue;
     items.push({
       task_id: task.id,
+      provider: task.provider,
       status: task.status,
       model: task.model,
       session_id: task.sessionId,
@@ -386,9 +294,7 @@ function listTasks(params) {
 function cancelTask(params) {
   const id = String(params.task_id || "").trim();
   const task = tasks.get(id);
-  if (!task) {
-    throw new Error(`Unknown task_id: ${id}`);
-  }
+  if (!task) throw new Error(`Unknown task_id: ${id}`);
   if (task.status !== "running") {
     return { task_id: id, status: task.status, message: "Task is not running." };
   }
@@ -401,9 +307,7 @@ function cancelTask(params) {
     } else {
       try {
         task.child.kill("SIGTERM");
-      } catch {
-        // Ignore
-      }
+      } catch {}
     }
   }
   persistTask(task);
@@ -412,118 +316,113 @@ function cancelTask(params) {
   return { task_id: id, status: "cancelled" };
 }
 
-// MCP Tool definitions
 const TOOLS = [
   {
-    name: "opencode_service_status",
+    name: "worker_list_providers",
     description:
-      "Check whether the local OpenCode background service is running. Pass ensure_running=true to start it if stopped (eliminates cold-start latency).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ensure_running: {
-          type: "boolean",
-          description: "Start the OpenCode background service if it is currently stopped.",
-          default: false,
-        },
-      },
-    },
+      "Auto-detect all supported local AI CLI coding agents on this machine (opencode, antigravity, claude-code, gemini-cli, codex, cursor, aider) and report their capabilities.",
+    inputSchema: { type: "object", properties: {} },
   },
   {
-    name: "opencode_list_models",
+    name: "worker_list_models",
     description:
-      "List available models in the user's local OpenCode CLI subscription (cached 60s). Use filter to narrow by provider or model name.",
+      "List available models for a CLI provider that supports model discovery (e.g. 'opencode', 'antigravity').",
     inputSchema: {
       type: "object",
       properties: {
+        provider: {
+          type: "string",
+          description: "Provider ID (default: 'opencode').",
+          default: "opencode",
+        },
         filter: {
           type: "string",
-          description: "Optional case-insensitive substring filter (e.g. 'claude', 'deepseek', 'free', 'opencode-go').",
+          description: "Optional case-insensitive substring filter.",
         },
         refresh: {
           type: "boolean",
-          description: "Bypass the 60s cache and query opencode models fresh.",
+          description: "Bypass the 60s cache.",
           default: false,
         },
       },
     },
   },
   {
-    name: "opencode_start_task",
+    name: "worker_start_task",
     description:
-      "Start an asynchronous OpenCode worker task using a model from the user's OpenCode subscription. Returns a durable task_id immediately (or waits up to wait_seconds if specified). Supports session continuation (session_id) and parallel git isolation (worktree).",
+      "Start an asynchronous worker task on ANY installed AI CLI (opencode, antigravity, claude-code, gemini-cli, codex, cursor, aider). Returns task_id immediately (~10ms) for parallel fan-out, with optional git worktree isolation and session continuation.",
     inputSchema: {
       type: "object",
-      required: ["prompt", "model"],
+      required: ["prompt"],
       properties: {
+        provider: {
+          type: "string",
+          enum: ["opencode", "antigravity", "claude-code", "gemini-cli", "codex", "cursor", "aider"],
+          description: "Target CLI worker provider (default: 'opencode').",
+          default: "opencode",
+        },
         prompt: {
           type: "string",
-          description: "Clear, self-contained task instruction for the OpenCode worker.",
+          description: "Clear, self-contained task instruction for the worker.",
         },
         model: {
           type: "string",
-          description: "Model in provider/model format (e.g. 'opencode-go/deepseek-v4.1-flash', 'opencode/claude-fable-5-2').",
+          description: "Model name/alias for the chosen provider (required for opencode; optional for others).",
         },
         cwd: {
           type: "string",
-          description: "Absolute working directory for the worker. Defaults to the server cwd.",
+          description: "Absolute working directory for the worker.",
         },
         session_id: {
           type: "string",
-          description: "Optional OpenCode session_id from a previous task to continue the same worker conversation with feedback.",
+          description: "Optional session/conversation ID from a previous task to continue with review feedback.",
         },
         worktree: {
           type: "string",
-          description: "Optional git worktree name to isolate parallel file edits.",
+          description: "Optional git worktree name to isolate parallel edits (native on opencode, git worktree managed automatically for all other CLIs).",
         },
         auto_approve: {
           type: "boolean",
-          description: "Pass --auto to auto-approve non-denied permissions. Keep false for read-only analysis; set true only when edits/commands are approved.",
+          description: "Allow the worker to edit files / run commands without interactive prompts. Keep false for read-only analysis.",
           default: false,
         },
         archived: {
           type: "boolean",
-          description: "Keep the session archived out of interactive OpenCode session lists (default true).",
+          description: "Keep opencode sessions archived out of interactive lists (default true).",
           default: true,
         },
         title: {
           type: "string",
-          description: "Optional short title for the OpenCode session.",
+          description: "Optional session title (opencode).",
         },
         wait_seconds: {
           type: "number",
-          description: "Optional seconds (0-30) to wait before returning. Use 0 for pure async fan-out; 10-25 for quick tasks.",
+          description: "Optional seconds (0-60) to wait before returning. Use 0 for parallel fan-out.",
           default: 0,
         },
       },
     },
   },
   {
-    name: "opencode_get_task",
+    name: "worker_get_task",
     description:
-      "Get the status, session_id, token usage, tool events, and output of an OpenCode worker task. Optionally wait up to wait_seconds (max 30) for completion.",
+      "Get the status, output, session_id, token usage, and tool events of any worker task. Optionally wait up to wait_seconds (max 60).",
     inputSchema: {
       type: "object",
       required: ["task_id"],
       properties: {
-        task_id: {
-          type: "string",
-          description: "Task ID returned by opencode_start_task.",
-        },
-        wait_seconds: {
-          type: "number",
-          description: "Optional seconds (0-30) to wait for the task to finish before returning.",
-          default: 0,
-        },
+        task_id: { type: "string", description: "Task ID returned by worker_start_task." },
+        wait_seconds: { type: "number", description: "Seconds (0-60) to wait for completion.", default: 0 },
       },
     },
   },
   {
-    name: "opencode_list_tasks",
-    description: "List all OpenCode worker tasks started in this session.",
+    name: "worker_list_tasks",
+    description: "List all worker tasks started in this MCP session (across all providers).",
     inputSchema: {
       type: "object",
       properties: {
+        provider: { type: "string", description: "Optional provider filter." },
         status: {
           type: "string",
           enum: ["running", "completed", "failed", "cancelled"],
@@ -533,100 +432,111 @@ const TOOLS = [
     },
   },
   {
-    name: "opencode_cancel_task",
-    description: "Cancel and terminate a running OpenCode worker task.",
+    name: "worker_cancel_task",
+    description: "Cancel and terminate a running worker task.",
     inputSchema: {
       type: "object",
       required: ["task_id"],
       properties: {
-        task_id: {
-          type: "string",
-          description: "Task ID to cancel.",
-        },
+        task_id: { type: "string", description: "Task ID to cancel." },
+      },
+    },
+  },
+  {
+    name: "opencode_service_status",
+    description:
+      "Check whether the local OpenCode background service is running. Pass ensure_running=true to warm it up.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ensure_running: { type: "boolean", default: false },
       },
     },
   },
 ];
 
-// JSON-RPC 2.0 over stdio
 function send(msg) {
   process.stdout.write(JSON.stringify(msg) + "\n");
 }
-
 function sendResult(id, result) {
   send({ jsonrpc: "2.0", id, result });
 }
-
 function sendError(id, code, message) {
   send({ jsonrpc: "2.0", id, error: { code, message } });
 }
 
 async function handleRequest(msg) {
   const { id, method, params } = msg;
-
-  // Notifications have no id
-  if (id === undefined || id === null) {
-    return;
-  }
+  if (id === undefined || id === null) return;
 
   try {
     if (method === "initialize") {
       sendResult(id, {
         protocolVersion: params?.protocolVersion || "2025-03-26",
-        capabilities: {
-          tools: {},
-        },
+        capabilities: { tools: {} },
         serverInfo: SERVER_INFO,
       });
       return;
     }
-
     if (method === "ping") {
       sendResult(id, {});
       return;
     }
-
     if (method === "tools/list") {
       sendResult(id, { tools: TOOLS });
       return;
     }
-
     if (method === "tools/call") {
       const toolName = params?.name;
       const args = params?.arguments || {};
       let data;
 
       switch (toolName) {
-        case "opencode_service_status":
-          data = await checkServiceStatus(Boolean(args.ensure_running));
+        case "worker_list_providers":
+          data = { providers: listProviders() };
           break;
-        case "opencode_list_models":
-          data = await listModels(args.filter, Boolean(args.refresh));
+        case "worker_list_models":
+        case "opencode_list_models": {
+          const adapter = getAdapter(args.provider || "opencode");
+          if (typeof adapter.listModels !== "function") {
+            data = {
+              provider: adapter.id,
+              models: [],
+              note: `${adapter.displayName} does not expose a CLI model listing command. Hint: ${adapter.defaultModelHint}`,
+            };
+          } else {
+            data = await adapter.listModels(args.filter, Boolean(args.refresh));
+          }
           break;
+        }
+        case "worker_start_task":
         case "opencode_start_task":
-          data = await startTask(args);
+          data = await startTask(args, "opencode");
           break;
+        case "worker_get_task":
         case "opencode_get_task":
           data = await getTask(args);
           break;
+        case "worker_list_tasks":
         case "opencode_list_tasks":
           data = listTasks(args);
           break;
+        case "worker_cancel_task":
         case "opencode_cancel_task":
           data = cancelTask(args);
           break;
+        case "opencode_service_status": {
+          const oc = getAdapter("opencode");
+          data = await oc.checkService(Boolean(args.ensure_running));
+          break;
+        }
         default:
           sendError(id, -32601, `Unknown tool: ${toolName}`);
           return;
       }
 
       sendResult(id, {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(data, null, 2),
-          },
-        ],
+        content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
       });
       return;
     }
@@ -636,12 +546,7 @@ async function handleRequest(msg) {
     if (method === "tools/call") {
       sendResult(id, {
         isError: true,
-        content: [
-          {
-            type: "text",
-            text: `Error: ${err instanceof Error ? err.message : String(err)}`,
-          },
-        ],
+        content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }],
       });
     } else {
       sendError(id, -32603, err instanceof Error ? err.message : String(err));
@@ -649,17 +554,12 @@ async function handleRequest(msg) {
   }
 }
 
-const rl = readline.createInterface({
-  input: process.stdin,
-  crlfDelay: Infinity,
-});
-
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on("line", (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;
   try {
-    const msg = JSON.parse(trimmed);
-    handleRequest(msg);
+    handleRequest(JSON.parse(trimmed));
   } catch (err) {
     sendError(null, -32700, `Parse error: ${err.message}`);
   }

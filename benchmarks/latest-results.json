@@ -1,47 +1,154 @@
 {
-  "model": "opencode-go/deepseek-v4.1-flash",
+  "version": "2.0.0",
+  "opencodeModel": "opencode-go/deepseek-v4.1-flash",
   "platform": "win32 (x64)",
   "node": "v24.19.0",
-  "timestamp": "2026-11-28T09:18:42.846Z",
+  "timestamp": "2026-11-28T09:30:35.343Z",
+  "providers": [
+    {
+      "provider": "opencode",
+      "display_name": "OpenCode CLI",
+      "installed": true,
+      "binary": "C:\\Users\\CAN\\AppData\\Roaming\\npm\\node_modules\\@opencode\\cli\\bin\\opencode.exe",
+      "supports_session": true,
+      "supports_native_worktree": true,
+      "supports_model_list": true,
+      "default_model_hint": "opencode-go/deepseek-v4.1-flash"
+    },
+    {
+      "provider": "antigravity",
+      "display_name": "Antigravity CLI (agy)",
+      "installed": true,
+      "binary": "C:\\Users\\CAN\\AppData\\Local\\agy\\bin\\agy.exe",
+      "supports_session": true,
+      "supports_native_worktree": false,
+      "supports_model_list": true,
+      "default_model_hint": "(default account model)"
+    },
+    {
+      "provider": "claude-code",
+      "display_name": "Claude Code CLI",
+      "installed": true,
+      "binary": "C:\\Users\\CAN\\AppData\\Roaming\\npm\\node_modules\\@anthropic-ai\\claude-code\\cli.js",
+      "supports_session": true,
+      "supports_native_worktree": false,
+      "supports_model_list": false,
+      "default_model_hint": "sonnet | opus | claude-sonnet-4-6"
+    },
+    {
+      "provider": "gemini-cli",
+      "display_name": "Gemini CLI",
+      "installed": true,
+      "binary": "C:\\Users\\CAN\\AppData\\Roaming\\npm\\node_modules\\@google\\gemini-cli\\bundle\\gemini.js",
+      "supports_session": true,
+      "supports_native_worktree": false,
+      "supports_model_list": false,
+      "default_model_hint": "gemini-2.5-pro | gemini-2.5-flash"
+    },
+    {
+      "provider": "codex",
+      "display_name": "OpenAI Codex CLI",
+      "installed": false,
+      "binary": null,
+      "supports_session": false,
+      "supports_native_worktree": false,
+      "supports_model_list": false,
+      "default_model_hint": "o3 | gpt-5-codex"
+    },
+    {
+      "provider": "cursor",
+      "display_name": "Cursor Agent CLI",
+      "installed": false,
+      "binary": null,
+      "supports_session": true,
+      "supports_native_worktree": false,
+      "supports_model_list": false,
+      "default_model_hint": "auto | sonnet-4.5 | gpt-5"
+    },
+    {
+      "provider": "aider",
+      "display_name": "Aider CLI",
+      "installed": false,
+      "binary": null,
+      "supports_session": false,
+      "supports_native_worktree": false,
+      "supports_model_list": false,
+      "default_model_hint": "sonnet | deepseek | gpt-4o"
+    }
+  ],
   "benchmarks": {
     "singleTask": {
-      "cliStandaloneMs": 3756,
-      "cliWarmMs": 2833,
-      "mcpWarmMs": 1673,
-      "outputs": [
-        "OK1",
-        "OK2",
-        "OK3"
-      ]
+      "opencodeCliStandaloneMs": 3547,
+      "opencodeCliWarmMs": 1409,
+      "opencodeMcpMs": 2291,
+      "antigravityCliMs": 33145,
+      "antigravityMcpMs": 13073
     },
-    "threeTaskFanout": {
-      "cliStandaloneSequentialMs": 10914,
-      "cliWarmSequentialMs": 4700,
-      "mcpAsyncDispatchBlockingMs": 27,
-      "mcpAsyncParallelTotalMs": 1997,
-      "speedupVsStandalone": 5.47,
-      "speedupVsWarmSequential": 2.35,
+    "opencodeThreeTaskFanout": {
+      "cliStandaloneSeqMs": 12063,
+      "cliWarmSeqMs": 5762,
+      "mcpDispatchBlockingMs": 135,
+      "mcpParallelTotalMs": 2013,
+      "speedupVsCold": 5.99,
+      "speedupVsWarm": 2.86
+    },
+    "crossIdeFanout": {
+      "providersUsed": [
+        "opencode",
+        "opencode",
+        "antigravity"
+      ],
+      "directCliSequentialMs": 27975,
+      "mcpAsyncDispatchBlockingMs": 25,
+      "mcpParallelTotalMs": 9558,
+      "speedup": 2.93,
       "outputs": [
-        "A: 10",
-        "B: 20",
-        "C: 30"
+        {
+          "provider": "opencode",
+          "output": "OC1",
+          "elapsed_ms": 1175
+        },
+        {
+          "provider": "opencode",
+          "output": "OC2",
+          "elapsed_ms": 1319
+        },
+        {
+          "provider": "antigravity",
+          "output": "AGY1",
+          "elapsed_ms": 9532
+        }
       ]
     },
     "sessionContinuation": {
-      "turn1Ms": 2879,
-      "turn2Ms": 1130,
-      "turn1Output": "TAMAM",
-      "turn2Output": "51",
-      "turn2Tokens": {
-        "input": 294,
-        "output": 3,
-        "reasoning": 0,
-        "cache": {
-          "read": 7552,
-          "write": 0
+      "opencode": {
+        "turn1Ms": 1772,
+        "turn2Ms": 1208,
+        "turn2Output": "51",
+        "turn2Tokens": {
+          "input": 148,
+          "output": 3,
+          "reasoning": 12,
+          "cache": {
+            "read": 7552,
+            "write": 0
+          }
         }
       },
-      "sessionId": "ses_dde8c6432ffef93UhQeXdYOt34"
+      "antigravity": {
+        "turn1Ms": 9120,
+        "turn2Ms": 6745,
+        "turn2Output": "48",
+        "turn2Tokens": {
+          "input": 13289,
+          "output": 427,
+          "reasoning": 421,
+          "cache": {
+            "read": 10048,
+            "write": 0
+          }
+        }
+      }
     }
   }
 }

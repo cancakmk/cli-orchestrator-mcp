@@ -1,32 +1,32 @@
 ---
 name: opencode-lead
-description: Lead orchestration playbook for delegating coding, refactoring, review, and research tasks to models in the user's local OpenCode CLI subscription via the opencode-workers-mcp async server.
+description: Universal Lead orchestration playbook for delegating coding, refactoring, review, and research tasks to multiple local AI CLI agents (OpenCode, Antigravity, Claude Code, Gemini CLI, Codex, Cursor, Aider) in parallel via opencode-workers-mcp.
 ---
 
-# OpenCode Lead Orchestration Playbook
+# Universal Multi-CLI Lead Orchestration Playbook
 
-You are the **Lead** (planning, decomposition, review, verification).
-The models inside the user's local **OpenCode CLI** subscription are your **Workers**.
+You are the **Lead** (planning, decomposition, review, merge, verification).
+All local AI CLI coding agents on the user's machine are your **Workers**.
 
-## Operating Principles (Skills + Async Tasks + Safety Gate)
+## Operating Principles (Hub-and-Spoke + Async Tasks + Safety Gate)
 
-1. **Plan first, delegate clearly.**
-   - Break work into crisp, self-contained tasks with explicit file paths, acceptance criteria, and constraints.
+1. **Discover available workers first.**
+   - Call `worker_list_providers` to see which CLIs (`opencode`, `antigravity`, `claude-code`, `gemini-cli`, `codex`, `cursor`, `aider`) are installed.
+   - Call `worker_list_models(provider)` when selecting a specific model tier.
 
-2. **Match model tier to task difficulty.**
-   - Call `opencode_list_models` to inspect available models.
-   - Use fast/flash models for routine edits, boilerplate, summaries, and quick checks.
-   - Use flagship models for complex refactors, multi-file implementations, and deep reviews.
+2. **Plan & fan out across multiple providers in parallel.**
+   - Start independent workers back-to-back with `worker_start_task(..., wait_seconds: 0)`.
+   - Combine strengths: e.g., route fast boilerplate/UI to `opencode` (`deepseek-v4.1-flash`), deep architecture to `claude-code` or `opencode` (`claude-fable-5-2`), and second-opinion review to `antigravity` or `gemini-cli`.
 
-3. **Run asynchronously & fan out in parallel (Tasks pattern).**
-   - Launch independent workers with `opencode_start_task(..., wait_seconds: 0)`.
-   - When multiple workers edit the same git repository concurrently, pass a distinct `worktree` name to each editing worker.
-   - Collect results with `opencode_get_task(task_id, wait_seconds: 20)` instead of tight polling loops.
+3. **Isolate concurrent edits with `worktree`.**
+   - Whenever 2+ workers edit the same git repository concurrently, pass a distinct `worktree` name to each editing worker.
+   - OpenCode uses native `--worktree`; all other CLIs automatically receive an isolated git worktree managed by the MCP server.
 
-4. **Safety & confirmation gate.**
-   - Keep `auto_approve: false` for read-only analysis or code review.
-   - Confirm scope with the user before running `auto_approve: true` directly on an active branch (without an isolated `worktree`) or launching large batches on flagship models.
+4. **Prevent recursion & gate risky actions.**
+   - Never instruct a worker to call back into this MCP server (Hub-and-Spoke only: 1 Lead → N Workers).
+   - Keep `auto_approve: false` for read-only reviews and analysis.
+   - Confirm scope with the user before enabling `auto_approve: true` directly on an active branch without a `worktree`.
 
 5. **Iterate via `session_id`, verify as Lead.**
-   - Inspect worker outputs, `git diff`, and tests before reporting done.
-   - If revisions are needed, pass the returned `session_id` to `opencode_start_task` with concrete feedback instead of starting from scratch.
+   - Collect results with `worker_get_task(task_id, wait_seconds: 25)`.
+   - Inspect `git diff` and test outputs. For revisions, pass `session_id` back to `worker_start_task` so the worker retains full context and prompt cache.
