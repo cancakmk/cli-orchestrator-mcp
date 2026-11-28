@@ -814,13 +814,56 @@ async function handleRequest(msg) {
   }
 }
 
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on("line", (line) => {
-  const trimmed = line.trim();
-  if (!trimmed) return;
-  try {
-    handleRequest(JSON.parse(trimmed));
-  } catch (err) {
-    sendError(null, -32700, `Parse error: ${err.message}`);
+async function runDoctor() {
+  const providers = listProviders(true);
+  const installed = providers.filter((p) => p.installed);
+  console.log(`\n${SERVER_INFO.name} v${SERVER_INFO.version} — Environment Doctor\n`);
+  console.log(`  Node.js:   ${process.version}`);
+  console.log(`  Platform:  ${process.platform} (${process.arch})`);
+  console.log(`  Tasks dir: ${TASKS_DIR || "(in-memory only)"}`);
+  console.log(`  Detected:  ${installed.length} of ${providers.length} CLI providers\n`);
+
+  for (const p of providers) {
+    const badge = p.installed ? "[INSTALLED]" : "[not found]";
+    const pad = p.provider.padEnd(13, " ");
+    console.log(`  ${badge}  ${pad} ${p.display_name}${p.binary ? `  -> ${p.binary}` : ""}`);
   }
-});
+
+  if (installed.some((p) => p.provider === "opencode")) {
+    try {
+      const oc = getAdapter("opencode");
+      const svc = await oc.checkService(false);
+      console.log(`\n  OpenCode daemon: ${svc.running ? `RUNNING (${svc.url})` : "stopped (auto-starts on first task)"}`);
+    } catch {}
+  }
+
+  console.log(`\n  Ready! Add to your IDE MCP config:\n`);
+  console.log(`    "command": "npx", "args": ["-y", "github:cancakmk/cli-orchestrator-mcp"]\n`);
+}
+
+const cliArgs = process.argv.slice(2);
+if (cliArgs.includes("--version") || cliArgs.includes("-v")) {
+  console.log(`${SERVER_INFO.name} v${SERVER_INFO.version}`);
+  process.exit(0);
+} else if (cliArgs.includes("--help") || cliArgs.includes("-h")) {
+  console.log(`${SERVER_INFO.name} v${SERVER_INFO.version} — Universal Multi-CLI Async MCP Server\n`);
+  console.log("Usage:");
+  console.log("  cli-orchestrator-mcp            Start MCP server over stdio (default)");
+  console.log("  cli-orchestrator-mcp --doctor   Check installed local AI CLIs and environment");
+  console.log("  cli-orchestrator-mcp --version  Print version");
+  process.exit(0);
+} else if (cliArgs.includes("--doctor")) {
+  await runDoctor();
+  process.exit(0);
+} else {
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on("line", (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    try {
+      handleRequest(JSON.parse(trimmed));
+    } catch (err) {
+      sendError(null, -32700, `Parse error: ${err.message}`);
+    }
+  });
+}

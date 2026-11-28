@@ -11,7 +11,7 @@
 
 `cli-orchestrator-mcp` is a **vendor-neutral, zero-dependency, asynchronous task-based MCP server** with a pluggable adapter architecture. Any IDE (**Antigravity, Claude Code, Cursor, VS Code, Windsurf, Cline / Roo Code, Zed**) can simultaneously dispatch tasks across **7 major local CLI agents** (**OpenCode, Antigravity CLI, Claude Code, Gemini CLI, OpenAI Codex, Cursor Agent CLI, and Aider**) with automatic `git worktree` isolation and stateful `session_id` continuation.
 
-[Architecture](#architecture) • [Supported CLIs](#supported-cli-workers-7-adapters) • [Benchmarks](#benchmarks-direct-cli-vs-cli-orchestrator-mcp) • [Tools](#mcp-tool-reference) • [IDE Setup](#ide-setup) • [Lead Skill](#lead-orchestration-skill)
+[Architecture](#architecture-hub-and-spoke-multi-ide-control) • [Supported CLIs](#supported-cli-workers-7-adapters) • [Benchmarks](#benchmarks-direct-cli-vs-cli-orchestrator-mcp) • [Tools](#mcp-tool-reference) • [Quick Start](#quick-start-zero-clone-via-npx) • [Lead Skill](#lead-orchestration-skill)
 
 ---
 
@@ -156,14 +156,12 @@ BENCH_MODEL=opencode/claude-fable-5-2 npm run bench
 
 ---
 
-## IDE Setup
+## Quick Start (Zero-Clone via `npx`)
+
+Check which local AI CLIs are installed and ready on your machine:
 
 ```bash
-git clone https://github.com/cancakmk/cli-orchestrator-mcp.git
-cd cli-orchestrator-mcp
-npm test
-# Optional live check against your installed CLIs:
-LIVE_TEST=1 npm test
+npx -y github:cancakmk/cli-orchestrator-mcp --doctor
 ```
 
 ### Antigravity / Cursor / Windsurf / Cline / Roo Code
@@ -172,8 +170,8 @@ Add to `mcp_config.json` (or `.cursor/mcp.json`):
 {
   "mcpServers": {
     "cli-orchestrator": {
-      "command": "node",
-      "args": ["/absolute/path/to/cli-orchestrator-mcp/server/index.mjs"]
+      "command": "npx",
+      "args": ["-y", "github:cancakmk/cli-orchestrator-mcp"]
     }
   }
 }
@@ -181,7 +179,7 @@ Add to `mcp_config.json` (or `.cursor/mcp.json`):
 
 ### Claude Code
 ```bash
-claude mcp add cli-orchestrator -- node /absolute/path/to/cli-orchestrator-mcp/server/index.mjs
+claude mcp add cli-orchestrator -- npx -y github:cancakmk/cli-orchestrator-mcp
 ```
 
 ### VS Code (GitHub Copilot MCP)
@@ -191,11 +189,19 @@ Add to `.vscode/mcp.json`:
   "servers": {
     "cli-orchestrator": {
       "type": "stdio",
-      "command": "node",
-      "args": ["/absolute/path/to/cli-orchestrator-mcp/server/index.mjs"]
+      "command": "npx",
+      "args": ["-y", "github:cancakmk/cli-orchestrator-mcp"]
     }
   }
 }
+```
+
+### Local Clone (For Development / Offline Use)
+```bash
+git clone https://github.com/cancakmk/cli-orchestrator-mcp.git
+cd cli-orchestrator-mcp
+npm test
+# Point your IDE MCP config to: node /absolute/path/to/cli-orchestrator-mcp/server/index.mjs
 ```
 
 ---
