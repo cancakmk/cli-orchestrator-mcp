@@ -50,7 +50,7 @@ if (prompt.startsWith("ECHO:")) {
   for (let i = 0; i < kb; i++) {
     process.stdout.write(chunk);
   }
-  process.exit(0);
+  process.stdout.end();
 } else {
   process.stdout.write("MOCK_OK\n");
   process.exit(0);
