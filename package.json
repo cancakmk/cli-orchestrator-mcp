@@ -1,0 +1,39 @@
+{
+  "name": "opencode-workers-mcp",
+  "version": "1.0.0",
+  "description": "Zero-dependency, async task-based MCP server that lets any AI IDE (Antigravity, Claude Code, Cursor, VS Code, Windsurf) lead while models in your local OpenCode CLI subscription execute coding, review, and research tasks.",
+  "type": "module",
+  "license": "MIT",
+  "homepage": "https://github.com/cancakmk/opencode-workers-mcp#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cancakmk/opencode-workers-mcp.git"
+  },
+  "bin": {
+    "opencode-workers-mcp": "./server/index.mjs"
+  },
+  "files": [
+    "server/",
+    "skills/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "node server/index.mjs",
+    "test": "node test/smoke.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "opencode",
+    "ai-agents",
+    "orchestration",
+    "async-tasks",
+    "antigravity",
+    "claude-code",
+    "cursor"
+  ]
+}
