@@ -67,9 +67,9 @@ try {
     clientInfo: { name: "claude-code", version: "2.1.110" },
   });
   assert.equal(init.result.serverInfo.name, "cli-orchestrator-mcp");
-  assert.equal(init.result.serverInfo.version, "3.1.0");
+  assert.equal(init.result.serverInfo.version, "3.1.1");
   assert.match(init.result.instructions, /worker_list_providers/);
-  console.log("PASS: initialize (v3.1.0 + built-in instructions)");
+  console.log("PASS: initialize (v3.1.1 + built-in instructions)");
 
   const toolsRes = await c1.rpc("tools/list");
   assert.equal(toolsRes.result.tools.length, 12);
@@ -413,6 +413,46 @@ try {
   console.log("PASS: CLI_ORCHESTRATOR_STRIP_ENV stripped secrets while preserving safe env");
 } finally {
   c5.close();
+}
+
+// --- Suite 6: Strict Allowlist Mode (CLI_ORCHESTRATOR_ALLOW_ENV) ---
+const c6 = createClient({
+  AIDER_BIN: mockWorkerPath,
+  CLI_ORCHESTRATOR_ALLOW_ENV: "ALLOWED_*,EXACT_OK",
+  ALLOWED_KEY: "yes-1",
+  EXACT_OK: "yes-2",
+  UNLISTED_SECRET: "must-not-leak",
+});
+try {
+  await c6.rpc("initialize", {
+    protocolVersion: "2025-03-26",
+    capabilities: {},
+    clientInfo: { name: "allowlist-check", version: "1.0.0" },
+  });
+  const a1 = parseToolText(
+    await c6.rpc("tools/call", {
+      name: "worker_start_task",
+      arguments: { provider: "aider", cwd: repoRoot, prompt: "ENV:ALLOWED_KEY", wait_seconds: 10 },
+    })
+  );
+  const a2 = parseToolText(
+    await c6.rpc("tools/call", {
+      name: "worker_start_task",
+      arguments: { provider: "aider", cwd: repoRoot, prompt: "ENV:EXACT_OK", wait_seconds: 10 },
+    })
+  );
+  const leaked = parseToolText(
+    await c6.rpc("tools/call", {
+      name: "worker_start_task",
+      arguments: { provider: "aider", cwd: repoRoot, prompt: "ENV:UNLISTED_SECRET", wait_seconds: 10 },
+    })
+  );
+  assert.equal(a1.output.trim(), "yes-1");
+  assert.equal(a2.output.trim(), "yes-2");
+  assert.equal(leaked.output.trim(), "MISSING");
+  console.log("PASS: CLI_ORCHESTRATOR_ALLOW_ENV strict allowlist blocked unlisted secrets");
+} finally {
+  c6.close();
 }
 
 // --- Suite 4: Disk persistence fallback across MCP server restarts ---

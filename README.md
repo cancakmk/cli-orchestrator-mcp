@@ -1,7 +1,7 @@
 # cli-orchestrator-mcp
 
 [![CI](https://github.com/cancakmk/cli-orchestrator-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/cancakmk/cli-orchestrator-mcp/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/Version-3.1.0-blue.svg)](package.json)
+[![Version](https://img.shields.io/badge/Version-3.1.1-blue.svg)](package.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D18-339933.svg)](https://nodejs.org/)
 [![Dependencies](https://img.shields.io/badge/Dependencies-0-brightgreen.svg)](#)
@@ -243,7 +243,8 @@ For deeper customization, you can also copy [`skills/cli-orchestrator-lead/SKILL
 | `CLI_ORCHESTRATOR_MAX_STDERR_BYTES` | `524288` (512 KB) | In-memory `stderr` ring-buffer cap per worker. |
 | `CLI_ORCHESTRATOR_EXCLUDE` | *(none)* | Comma-separated provider IDs to disable (e.g. `claude-code,aider`). |
 | `CLI_ORCHESTRATOR_ALLOWED_ROOTS` | *(unrestricted)* | Workspace allowlist (`;` on Windows / `:` on Unix or comma-separated) restricting allowed `cwd` paths. |
-| `CLI_ORCHESTRATOR_STRIP_ENV` | *(none)* | Comma-separated env variable names or `PREFIX_*` wildcards stripped before spawning workers (e.g. `AWS_*,DATABASE_URL`). |
+| `CLI_ORCHESTRATOR_ALLOW_ENV` | *(inherit all)* | **Strict allowlist mode:** when set, workers receive **only** essential OS variables (`PATH`, `HOME`/`USERPROFILE`, `TEMP`, etc.) plus matching names/`PREFIX_*` patterns (e.g. `ANTHROPIC_API_KEY,OPENAI_*,HTTPS_PROXY`). |
+| `CLI_ORCHESTRATOR_STRIP_ENV` | *(none)* | Denylist of comma-separated env variable names or `PREFIX_*` wildcards stripped before spawning workers (e.g. `AWS_*,DATABASE_URL`). |
 | `CLI_ORCHESTRATOR_HOST` | Auto-detected | Optional explicit host client ID override for the self-invocation guard. |
 | `CLI_ORCHESTRATOR_MAX_DEPTH` | `1` | Maximum nesting depth (`CLI_ORCHESTRATOR_DEPTH`) before recursion is blocked. |
 | `OPENCODE_BIN`, `AGY_BIN`, `CLAUDE_BIN`, `GEMINI_BIN`, `CODEX_BIN`, `CURSOR_BIN`, `AIDER_BIN` | Auto-detected | Optional explicit binary path override per CLI provider. |

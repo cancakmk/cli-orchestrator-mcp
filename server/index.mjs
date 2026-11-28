@@ -20,7 +20,7 @@ import { execCmd } from "./adapters/utils.mjs";
 
 const SERVER_INFO = {
   name: "cli-orchestrator-mcp",
-  version: "3.1.0",
+  version: "3.1.1",
 };
 
 const MAX_STDOUT_BYTES = Math.max(64 * 1024, Number(process.env.CLI_ORCHESTRATOR_MAX_STDOUT_BYTES || 4 * 1024 * 1024));
@@ -52,6 +52,46 @@ const STRIP_ENV_PATTERNS = String(process.env.CLI_ORCHESTRATOR_STRIP_ENV || "")
   .map((s) => s.trim())
   .filter(Boolean);
 
+const ALLOW_ENV_PATTERNS = String(process.env.CLI_ORCHESTRATOR_ALLOW_ENV || "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+const ESSENTIAL_OS_ENV = new Set([
+  "PATH",
+  "PATHEXT",
+  "SYSTEMROOT",
+  "WINDIR",
+  "COMSPEC",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "USERPROFILE",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "PROGRAMFILES",
+  "PROGRAMFILES(X86)",
+  "TEMP",
+  "TMP",
+  "TMPDIR",
+  "LANG",
+  "LC_ALL",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "XDG_CACHE_HOME",
+]);
+
+function matchesEnvPattern(key, patterns) {
+  const upper = key.toUpperCase();
+  return patterns.some((pat) => {
+    const p = pat.toUpperCase();
+    return p.endsWith("*") ? upper.startsWith(p.slice(0, -1)) : upper === p;
+  });
+}
+
 function assertAllowedWorkspace(targetDir) {
   if (ALLOWED_ROOTS.length === 0) return;
   let resolved;
@@ -74,16 +114,25 @@ function assertAllowedWorkspace(targetDir) {
 }
 
 function buildWorkerEnv(providerId) {
-  const env = { ...process.env };
+  let env;
+  if (ALLOW_ENV_PATTERNS.length > 0) {
+    // Strict allowlist mode: only essential OS vars + explicitly allowed patterns
+    env = {};
+    for (const [key, val] of Object.entries(process.env)) {
+      if (val === undefined) continue;
+      if (ESSENTIAL_OS_ENV.has(key.toUpperCase()) || matchesEnvPattern(key, ALLOW_ENV_PATTERNS)) {
+        env[key] = val;
+      }
+    }
+  } else {
+    env = { ...process.env };
+  }
+
   if (STRIP_ENV_PATTERNS.length > 0) {
     for (const key of Object.keys(env)) {
-      const matched = STRIP_ENV_PATTERNS.some((pat) => {
-        if (pat.endsWith("*")) {
-          return key.toUpperCase().startsWith(pat.slice(0, -1).toUpperCase());
-        }
-        return key.toUpperCase() === pat.toUpperCase();
-      });
-      if (matched) delete env[key];
+      if (matchesEnvPattern(key, STRIP_ENV_PATTERNS)) {
+        delete env[key];
+      }
     }
   }
   env.CLI_ORCHESTRATOR_DEPTH = String(CURRENT_DEPTH + 1);
