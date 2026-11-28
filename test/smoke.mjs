@@ -67,13 +67,13 @@ try {
     clientInfo: { name: "claude-code", version: "2.1.110" },
   });
   assert.equal(init.result.serverInfo.name, "cli-orchestrator-mcp");
-  assert.equal(init.result.serverInfo.version, "2.3.0");
+  assert.equal(init.result.serverInfo.version, "3.0.0");
   assert.match(init.result.instructions, /worker_list_providers/);
-  console.log("PASS: initialize (v2.3.0 + built-in instructions)");
+  console.log("PASS: initialize (v3.0.0 + built-in instructions)");
 
   const toolsRes = await c1.rpc("tools/list");
-  assert.equal(toolsRes.result.tools.length, 9);
-  console.log("PASS: tools/list (9 tools)");
+  assert.equal(toolsRes.result.tools.length, 12);
+  console.log("PASS: tools/list (12 tools)");
 
   const prov = parseToolText(await c1.rpc("tools/call", { name: "worker_list_providers", arguments: {} }));
   assert.equal(prov.host_provider, "claude-code");
@@ -119,11 +119,12 @@ try {
   c2.close();
 }
 
-// --- Suite 3: P0 Hardening (10 Parallel Workers, Timeout, Crash, Memory Cap, Worktree Lock, Disk Recovery) ---
+// --- Suite 3: P0 Hardening + v3.0.0 Orchestration (Queue, Retry, DAG Workflow, Stats) ---
 let savedTaskId = null;
 const c3 = createClient({
   AIDER_BIN: mockWorkerPath,
   CLI_ORCHESTRATOR_MAX_STDOUT_BYTES: String(64 * 1024),
+  CLI_ORCHESTRATOR_MAX_CONCURRENT: "4",
 });
 try {
   await c3.rpc("initialize", {
@@ -230,6 +231,95 @@ try {
   assert.equal(cleaned.removed_worktree, true);
   assert.equal(cleaned.deleted_branch, true);
   console.log("PASS: worktree concurrency lock + cleanup guard + branch deletion");
+
+  // 3F. Automatic retry (FLAKY fails attempt 1, succeeds attempt 2)
+  const flakyMarker = path.join(testTasksDir, "flaky.marker");
+  const retryRes = parseToolText(
+    await c3.rpc("tools/call", {
+      name: "worker_start_task",
+      arguments: {
+        provider: "aider",
+        prompt: `FLAKY:${flakyMarker}`,
+        max_retries: 2,
+        retry_delay_ms: 100,
+        wait_seconds: 10,
+      },
+    })
+  );
+  assert.equal(retryRes.status, "completed");
+  assert.equal(retryRes.attempts, 2);
+  assert.equal(retryRes.output.trim(), "RECOVERED_ON_RETRY");
+  console.log("PASS: automatic retry (attempts=2 -> RECOVERED_ON_RETRY)");
+
+  // 3G. Diamond DAG Workflow with {{node.output}} interpolation
+  const wfRes = parseToolText(
+    await c3.rpc("tools/call", {
+      name: "worker_run_workflow",
+      arguments: {
+        name: "diamond-pipeline",
+        wait_seconds: 20,
+        tasks: [
+          { id: "backend", provider: "aider", prompt: "ECHO:API_OK" },
+          { id: "frontend", provider: "aider", prompt: "ECHO:UI_OK" },
+          {
+            id: "integration",
+            provider: "aider",
+            depends_on: ["backend", "frontend"],
+            prompt: "ECHO:INT({{backend.output}}+{{frontend.output}})",
+          },
+          {
+            id: "review",
+            provider: "aider",
+            depends_on: ["integration"],
+            prompt: "ECHO:REV[{{integration.output}}]",
+          },
+        ],
+      },
+    })
+  );
+  assert.equal(wfRes.status, "completed");
+  assert.equal(wfRes.nodes.review.output.trim(), "REV[INT(API_OK+UI_OK)]");
+  console.log("PASS: DAG workflow (diamond + {{node.output}} interpolation)");
+
+  // 3H. DAG cycle detection
+  const cycRes = await c3.rpc("tools/call", {
+    name: "worker_run_workflow",
+    arguments: {
+      tasks: [
+        { id: "a", provider: "aider", depends_on: ["b"], prompt: "ECHO:A" },
+        { id: "b", provider: "aider", depends_on: ["a"], prompt: "ECHO:B" },
+      ],
+    },
+  });
+  assert.equal(cycRes.result.isError, true);
+  assert.match(cycRes.result.content[0].text, /Circular dependency/);
+  console.log("PASS: DAG cycle detection");
+
+  // 3I. DAG failure cascade -> downstream node marked skipped
+  const failWf = parseToolText(
+    await c3.rpc("tools/call", {
+      name: "worker_run_workflow",
+      arguments: {
+        wait_seconds: 15,
+        tasks: [
+          { id: "step1", provider: "aider", prompt: "CRASH:STEP1_FAIL" },
+          { id: "step2", provider: "aider", depends_on: ["step1"], prompt: "ECHO:NEVER" },
+        ],
+      },
+    })
+  );
+  assert.equal(failWf.status, "failed");
+  assert.equal(failWf.nodes.step1.status, "failed");
+  assert.equal(failWf.nodes.step2.status, "skipped");
+  console.log("PASS: DAG failure cascade (downstream skipped)");
+
+  // 3J. Provider observability stats
+  const stats = parseToolText(await c3.rpc("tools/call", { name: "worker_stats", arguments: {} }));
+  assert.equal(stats.max_concurrent, 4);
+  assert.ok(stats.providers.aider.total >= 15);
+  assert.ok(stats.providers.aider.total_retries >= 1);
+  assert.ok(stats.providers.aider.success_rate > 0);
+  console.log(`PASS: worker_stats (total=${stats.providers.aider.total}, retries=${stats.providers.aider.total_retries}, success_rate=${stats.providers.aider.success_rate}%)`);
 } finally {
   c3.close();
 }

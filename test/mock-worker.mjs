@@ -8,11 +8,22 @@
  *   - "FLOOD:<kb>"      -> prints <kb> KB to stdout and exits 0
  */
 
+import fs from "node:fs";
+
 const idx = process.argv.indexOf("--message");
 const prompt = idx !== -1 ? process.argv[idx + 1] || "" : "";
 
 if (prompt.startsWith("ECHO:")) {
   process.stdout.write(prompt.slice(5) + "\n");
+  process.exit(0);
+} else if (prompt.startsWith("FLAKY:")) {
+  const marker = prompt.slice(6);
+  if (!fs.existsSync(marker)) {
+    fs.writeFileSync(marker, "1", "utf8");
+    process.stderr.write("TRANSIENT_FAILURE\n");
+    process.exit(1);
+  }
+  process.stdout.write("RECOVERED_ON_RETRY\n");
   process.exit(0);
 } else if (prompt.startsWith("SLEEP:")) {
   const ms = Number(prompt.slice(6)) || 500;

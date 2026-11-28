@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 /**
- * cli-orchestrator-mcp (v2.1.0 — Universal Multi-CLI Async Orchestrator)
+ * cli-orchestrator-mcp (v3.0.0 — Universal Multi-CLI Orchestration Engine)
  * Zero-dependency Node.js ESM MCP server (JSON-RPC 2.0 over stdio)
  *
  * Lets ANY MCP-compatible AI IDE act as Lead and orchestrate multiple
- * local CLI coding agents in parallel:
- *   opencode | antigravity (agy) | claude-code | gemini-cli | codex | cursor | aider
+ * local CLI coding agents in parallel with DAG workflows, priority concurrency
+ * queuing, auto-retry, git worktree locking, and provider stats.
  */
 
 import { spawn } from "node:child_process";
@@ -20,12 +20,12 @@ import { execCmd } from "./adapters/utils.mjs";
 
 const SERVER_INFO = {
   name: "cli-orchestrator-mcp",
-  version: "2.3.0",
+  version: "3.0.0",
 };
 
 const MAX_STDOUT_BYTES = Math.max(64 * 1024, Number(process.env.CLI_ORCHESTRATOR_MAX_STDOUT_BYTES || 4 * 1024 * 1024));
 const MAX_STDERR_BYTES = Math.max(16 * 1024, Number(process.env.CLI_ORCHESTRATOR_MAX_STDERR_BYTES || 512 * 1024));
-
+const MAX_CONCURRENT = Math.max(1, Number(process.env.CLI_ORCHESTRATOR_MAX_CONCURRENT || 4) || 4);
 const CURRENT_DEPTH = Math.max(0, Number(process.env.CLI_ORCHESTRATOR_DEPTH || 0) || 0);
 const MAX_DEPTH = Math.max(1, Number(process.env.CLI_ORCHESTRATOR_MAX_DEPTH || 1) || 1);
 const EXCLUDED_PROVIDERS = new Set(
@@ -70,7 +70,10 @@ function resolveTasksDir() {
 
 const TASKS_DIR = resolveTasksDir();
 const tasks = new Map();
+const workflows = new Map();
 const worktreeLocks = new Map(); // lockKey -> taskId
+const pendingQueue = []; // array of task objects waiting for a concurrency slot
+let activeRunningCount = 0;
 
 function getTaskLogPath(taskId) {
   return TASKS_DIR ? path.join(TASKS_DIR, `${taskId}.json`) : null;
@@ -81,6 +84,16 @@ function persistTaskAsync(task) {
   if (!logPath) return;
   const payload = JSON.stringify(formatTask(task, { includeRawErrors: true }), null, 2);
   void fsp.writeFile(logPath, payload, "utf8").catch(() => {});
+}
+
+function isTerminalStatus(status) {
+  return (
+    status === "completed" ||
+    status === "failed" ||
+    status === "cancelled" ||
+    status === "timed_out" ||
+    status === "skipped"
+  );
 }
 
 function formatTask(task, { includeRawErrors = false, maxOutputChars = 0 } = {}) {
@@ -97,11 +110,14 @@ function formatTask(task, { includeRawErrors = false, maxOutputChars = 0 } = {})
     task_id: task.id,
     provider: task.provider,
     status: task.status,
+    priority: task.priority,
+    attempts: task.attempts,
+    max_retries: task.maxRetries,
     model: task.model || null,
     cwd: task.cwd,
     worktree: task.worktree || null,
     session_id: task.sessionId || null,
-    elapsed_ms: (task.finishedAt || now) - task.startedAt,
+    elapsed_ms: task.startedAt ? (task.finishedAt || now) - task.startedAt : 0,
     tokens: task.tokens,
     cost: task.cost,
     tool_events: task.toolEvents,
@@ -109,9 +125,7 @@ function formatTask(task, { includeRawErrors = false, maxOutputChars = 0 } = {})
     truncated,
     output,
   };
-  if (truncated) {
-    result.log_path = getTaskLogPath(task.id);
-  }
+  if (truncated) result.log_path = getTaskLogPath(task.id);
   if (task.memoryCapped) result.memory_capped = true;
   if (task.error) result.error = task.error;
   if (task.stderr && (task.status === "failed" || task.status === "timed_out" || task.status === "running")) {
@@ -123,7 +137,7 @@ function formatTask(task, { includeRawErrors = false, maxOutputChars = 0 } = {})
 
 function waitForTask(task, waitSeconds) {
   const clamped = Math.max(0, Math.min(60, Number(waitSeconds) || 0));
-  if (clamped <= 0 || task.status !== "running") return Promise.resolve();
+  if (clamped <= 0 || isTerminalStatus(task.status)) return Promise.resolve();
   return new Promise((resolve) => {
     let settled = false;
     const onDone = () => {
@@ -157,32 +171,29 @@ async function waitForTasks(params) {
   const maxOutputChars = Math.max(0, Number(params.max_output_chars) || 0);
 
   if (waitSeconds > 0) {
-    const running = targetTasks.filter((t) => t.status === "running");
-    if (running.length > 0) {
+    const active = targetTasks.filter((t) => !isTerminalStatus(t.status));
+    if (active.length > 0) {
       if (mode === "any") {
-        // Only wait if none have finished yet
-        const alreadyDone = targetTasks.some((t) => t.status !== "running");
+        const alreadyDone = targetTasks.some((t) => isTerminalStatus(t.status));
         if (!alreadyDone) {
-          await Promise.race(running.map((t) => waitForTask(t, waitSeconds)));
+          await Promise.race(active.map((t) => waitForTask(t, waitSeconds)));
         }
       } else {
-        await Promise.all(running.map((t) => waitForTask(t, waitSeconds)));
+        await Promise.all(active.map((t) => waitForTask(t, waitSeconds)));
       }
     }
   }
 
   return {
     mode,
-    all_done: targetTasks.every((t) => t.status !== "running"),
+    all_done: targetTasks.every((t) => isTerminalStatus(t.status)),
     tasks: targetTasks.map((t) => formatTask(t, { maxOutputChars })),
   };
 }
 
 function linkWorktreeExtras(topLevel, wtPath, { linkDeps = true, copyEnv = false } = {}) {
   const linked = [];
-
   if (linkDeps) {
-    // Symlink/junction heavy dependency dirs so workers don't waste time re-installing
     for (const dirName of ["node_modules", ".venv"]) {
       const src = path.join(topLevel, dirName);
       const dst = path.join(wtPath, dirName);
@@ -194,8 +205,6 @@ function linkWorktreeExtras(topLevel, wtPath, { linkDeps = true, copyEnv = false
       }
     }
   }
-
-  // Secret isolation: only copy .env files when explicitly opted in (copy_env: true)
   if (copyEnv) {
     for (const envFile of [".env", ".env.local"]) {
       const src = path.join(topLevel, envFile);
@@ -208,7 +217,6 @@ function linkWorktreeExtras(topLevel, wtPath, { linkDeps = true, copyEnv = false
       }
     }
   }
-
   return linked;
 }
 
@@ -227,15 +235,9 @@ async function ensureGitWorktree(baseCwd, worktreeName, { linkDeps = true, copyE
   fs.mkdirSync(wtRoot, { recursive: true });
   const branchName = `worker/${safeName}`;
   try {
-    await execCmd("git", ["worktree", "add", "-b", branchName, wtPath], {
-      cwd: topLevel,
-      timeoutMs: 15000,
-    });
+    await execCmd("git", ["worktree", "add", "-b", branchName, wtPath], { cwd: topLevel, timeoutMs: 15000 });
   } catch {
-    await execCmd("git", ["worktree", "add", wtPath, branchName], {
-      cwd: topLevel,
-      timeoutMs: 15000,
-    });
+    await execCmd("git", ["worktree", "add", wtPath, branchName], { cwd: topLevel, timeoutMs: 15000 });
   }
   linkWorktreeExtras(topLevel, wtPath, { linkDeps, copyEnv });
   return { wtPath, topLevel, safeName };
@@ -266,17 +268,13 @@ async function cleanupWorktree(params) {
 
   let removedWorktree = false;
   if (fs.existsSync(wtPath)) {
-    // Unlink junction/symlinks first so git worktree remove doesn't choke on Windows
     for (const dirName of ["node_modules", ".venv"]) {
       const dst = path.join(wtPath, dirName);
       try {
         if (fs.lstatSync(dst).isSymbolicLink()) fs.unlinkSync(dst);
       } catch {}
     }
-    await execCmd("git", ["worktree", "remove", "--force", wtPath], {
-      cwd: topLevel,
-      timeoutMs: 15000,
-    });
+    await execCmd("git", ["worktree", "remove", "--force", wtPath], { cwd: topLevel, timeoutMs: 15000 });
     removedWorktree = true;
   }
 
@@ -305,7 +303,6 @@ function killProcessTree(child) {
   if (process.platform === "win32") {
     spawn("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true });
   } else {
-    // Kill entire process group (spawned with detached: true on POSIX)
     try {
       process.kill(-pid, "SIGTERM");
     } catch {
@@ -323,13 +320,15 @@ function releaseWorktreeLock(task) {
 }
 
 function shutdownRunningTasks() {
+  pendingQueue.length = 0;
   for (const task of tasks.values()) {
-    if (task.status === "running") {
+    if (task.status === "running" || task.status === "queued") {
       if (task.timeoutHandle) clearTimeout(task.timeoutHandle);
+      if (task.retryHandle) clearTimeout(task.retryHandle);
       releaseWorktreeLock(task);
       task.status = "cancelled";
       task.finishedAt = Date.now();
-      killProcessTree(task.child);
+      if (task.child) killProcessTree(task.child);
     }
   }
 }
@@ -342,6 +341,181 @@ process.on("SIGTERM", () => {
   shutdownRunningTasks();
   process.exit(0);
 });
+
+function enqueueTask(task) {
+  pendingQueue.push(task);
+  // Higher priority runs first; FIFO tie-break via createdAt
+  pendingQueue.sort((a, b) => b.priority - a.priority || a.createdAt - b.createdAt);
+  drainQueue();
+}
+
+function drainQueue() {
+  while (activeRunningCount < MAX_CONCURRENT && pendingQueue.length > 0) {
+    const next = pendingQueue.shift();
+    if (!next || next.status !== "queued") continue;
+    void launchTaskExecution(next);
+  }
+}
+
+async function launchTaskExecution(task) {
+  const adapter = getAdapter(task.provider);
+  activeRunningCount++;
+  task.status = "running";
+  task.attempts++;
+  if (!task.startedAt) task.startedAt = Date.now();
+  task.textParts = [];
+  task.stderr = "";
+  task.error = null;
+  task.memoryCapped = false;
+
+  const finalize = (status, errMsg = null) => {
+    if (task.status !== "running") return;
+    if (task.timeoutHandle) {
+      clearTimeout(task.timeoutHandle);
+      task.timeoutHandle = null;
+    }
+    activeRunningCount = Math.max(0, activeRunningCount - 1);
+
+    // Auto-retry on transient failure (never retry cancelled)
+    const canRetry =
+      (status === "failed" || status === "timed_out") &&
+      task.attempts <= task.maxRetries;
+
+    if (canRetry) {
+      const delayMs = task.retryDelayMs * Math.pow(2, task.attempts - 1);
+      task.status = "queued";
+      task.error = null;
+      task.retryHandle = setTimeout(() => {
+        task.retryHandle = null;
+        if (task.status === "queued") enqueueTask(task);
+      }, delayMs);
+      task.retryHandle.unref?.();
+      drainQueue();
+      return;
+    }
+
+    releaseWorktreeLock(task);
+    task.status = status;
+    task.finishedAt = Date.now();
+    if (errMsg && !task.error) task.error = errMsg;
+    persistTaskAsync(task);
+
+    for (const w of task.waiters) w();
+    task.waiters.clear();
+    for (const hook of task.onTerminal) hook(task);
+    task.onTerminal.clear();
+
+    drainQueue();
+  };
+
+  let spec;
+  try {
+    if (typeof adapter.beforeRun === "function") {
+      await adapter.beforeRun();
+    }
+    spec = adapter.buildSpawnSpec({
+      prompt: task.prompt,
+      model: task.model,
+      sessionId: task.sessionId,
+      worktree: task.nativeWorktree,
+      autoApprove: task.autoApprove,
+      archived: task.archived,
+      title: task.title,
+    });
+  } catch (err) {
+    finalize("failed", err instanceof Error ? err.message : String(err));
+    return;
+  }
+
+  const child = spawn(spec.command, spec.args, {
+    cwd: task.cwd,
+    env: {
+      ...process.env,
+      CLI_ORCHESTRATOR_DEPTH: String(CURRENT_DEPTH + 1),
+      CLI_ORCHESTRATOR_PARENT: adapter.id,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+    detached: process.platform !== "win32",
+  });
+
+  task.child = child;
+  persistTaskAsync(task);
+
+  let rawStdout = "";
+  let rawStdoutBytes = 0;
+  let lineBuf = "";
+
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    const chunkBytes = Buffer.byteLength(chunk, "utf8");
+    if (rawStdoutBytes < MAX_STDOUT_BYTES) {
+      const remaining = MAX_STDOUT_BYTES - rawStdoutBytes;
+      const slice = chunkBytes <= remaining ? chunk : chunk.slice(0, remaining);
+      rawStdout += slice;
+      rawStdoutBytes += Buffer.byteLength(slice, "utf8");
+      if (chunkBytes > remaining) task.memoryCapped = true;
+    } else {
+      task.memoryCapped = true;
+    }
+
+    if (typeof adapter.parseStreamLine === "function" && !task.memoryCapped) {
+      lineBuf += chunk;
+      let idx;
+      while ((idx = lineBuf.indexOf("\n")) !== -1) {
+        const line = lineBuf.slice(0, idx).trim();
+        lineBuf = lineBuf.slice(idx + 1);
+        if (line) adapter.parseStreamLine(line, task);
+      }
+    }
+  });
+
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk) => {
+    task.stderr += chunk;
+    if (task.stderr.length > MAX_STDERR_BYTES) {
+      task.stderr = task.stderr.slice(-MAX_STDERR_BYTES);
+      task.memoryCapped = true;
+    }
+  });
+
+  if (task.timeoutSec > 0) {
+    task.timeoutHandle = setTimeout(() => {
+      if (task.status !== "running") return;
+      killProcessTree(child);
+      finalize("timed_out", `Task timed out after ${task.timeoutSec}s`);
+    }, task.timeoutSec * 1000);
+    task.timeoutHandle.unref?.();
+  }
+
+  child.on("error", (err) => {
+    finalize("failed", `Failed to spawn ${adapter.id}: ${err.message}`);
+  });
+
+  child.on("close", (code) => {
+    if (task.status === "cancelled") {
+      task.finishedAt = task.finishedAt || Date.now();
+      persistTaskAsync(task);
+      for (const w of task.waiters) w();
+      task.waiters.clear();
+      return;
+    }
+    if (typeof adapter.parseStreamLine === "function" && lineBuf.trim()) {
+      adapter.parseStreamLine(lineBuf.trim(), task);
+    }
+    if (typeof adapter.parseFinalStdout === "function") {
+      adapter.parseFinalStdout(rawStdout, task);
+    }
+    if (code === 0 && !task.error) {
+      finalize("completed");
+    } else {
+      finalize(
+        "failed",
+        task.error || `${adapter.id} exited with code ${code}${task.stderr ? `: ${task.stderr.trim()}` : ""}`
+      );
+    }
+  });
+}
 
 async function startTask(params) {
   if (CURRENT_DEPTH >= MAX_DEPTH) {
@@ -357,11 +531,8 @@ async function startTask(params) {
   const adapter = getAdapter(provider);
 
   if (EXCLUDED_PROVIDERS.has(adapter.id)) {
-    throw new Error(
-      `Provider '${adapter.id}' is disabled via CLI_ORCHESTRATOR_EXCLUDE.`
-    );
+    throw new Error(`Provider '${adapter.id}' is disabled via CLI_ORCHESTRATOR_EXCLUDE.`);
   }
-
   if (hostProvider && adapter.id === hostProvider && params.allow_self !== true) {
     throw new Error(
       `Self-invocation blocked: host MCP client is '${hostProvider}'. Use a different worker provider, or pass allow_self=true to override intentionally.`
@@ -424,49 +595,28 @@ async function startTask(params) {
     }
   }
 
-  let spec;
-  try {
-    if (typeof adapter.beforeRun === "function") {
-      await adapter.beforeRun();
-    }
-
-    spec = adapter.buildSpawnSpec({
-      prompt,
-      model,
-      sessionId: params.session_id ? String(params.session_id) : null,
-      worktree: nativeWorktree,
-      autoApprove: params.auto_approve === true,
-      archived: params.archived !== false,
-      title: params.title ? String(params.title) : null,
-    });
-  } catch (err) {
-    if (worktreeLockKey) worktreeLocks.delete(worktreeLockKey);
-    throw err;
-  }
-
-  const child = spawn(spec.command, spec.args, {
-    cwd,
-    env: {
-      ...process.env,
-      CLI_ORCHESTRATOR_DEPTH: String(CURRENT_DEPTH + 1),
-      CLI_ORCHESTRATOR_PARENT: adapter.id,
-    },
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true,
-    detached: process.platform !== "win32",
-  });
-
   const task = {
     id,
     provider: adapter.id,
-    status: "running",
+    status: "queued",
+    priority: Number(params.priority) || 0,
+    attempts: 0,
+    maxRetries: Math.max(0, Math.min(3, Number(params.max_retries) || 0)),
+    retryDelayMs: Math.max(100, Math.min(10000, Number(params.retry_delay_ms) || 500)),
+    timeoutSec: params.timeout_seconds === undefined ? 300 : Math.max(0, Number(params.timeout_seconds) || 0),
+    prompt,
     model,
     cwd,
     worktree: requestedWorktree,
+    nativeWorktree,
     worktreeLockKey,
+    autoApprove: params.auto_approve === true,
+    archived: params.archived !== false,
+    title: params.title ? String(params.title) : null,
     promptPreview: prompt.slice(0, 140),
     sessionId: params.session_id ? String(params.session_id) : null,
-    startedAt: Date.now(),
+    createdAt: Date.now(),
+    startedAt: null,
     finishedAt: null,
     textParts: [],
     toolEvents: [],
@@ -475,103 +625,15 @@ async function startTask(params) {
     stderr: "",
     memoryCapped: false,
     error: null,
-    child,
+    child: null,
     timeoutHandle: null,
+    retryHandle: null,
     waiters: new Set(),
+    onTerminal: new Set(),
   };
 
   tasks.set(id, task);
-
-  let rawStdout = "";
-  let rawStdoutBytes = 0;
-  let lineBuf = "";
-  child.stdout.setEncoding("utf8");
-  child.stdout.on("data", (chunk) => {
-    const chunkBytes = Buffer.byteLength(chunk, "utf8");
-    if (rawStdoutBytes < MAX_STDOUT_BYTES) {
-      const remaining = MAX_STDOUT_BYTES - rawStdoutBytes;
-      const slice = chunkBytes <= remaining ? chunk : chunk.slice(0, remaining);
-      rawStdout += slice;
-      rawStdoutBytes += Buffer.byteLength(slice, "utf8");
-      if (chunkBytes > remaining) task.memoryCapped = true;
-    } else {
-      task.memoryCapped = true;
-    }
-
-    if (typeof adapter.parseStreamLine === "function" && !task.memoryCapped) {
-      lineBuf += chunk;
-      let idx;
-      while ((idx = lineBuf.indexOf("\n")) !== -1) {
-        const line = lineBuf.slice(0, idx).trim();
-        lineBuf = lineBuf.slice(idx + 1);
-        if (line) adapter.parseStreamLine(line, task);
-      }
-    }
-  });
-
-  child.stderr.setEncoding("utf8");
-  child.stderr.on("data", (chunk) => {
-    task.stderr += chunk;
-    if (task.stderr.length > MAX_STDERR_BYTES) {
-      task.stderr = task.stderr.slice(-MAX_STDERR_BYTES);
-      task.memoryCapped = true;
-    }
-  });
-
-  const finish = (status, errMsg = null) => {
-    if (task.status !== "running") return;
-    if (task.timeoutHandle) {
-      clearTimeout(task.timeoutHandle);
-      task.timeoutHandle = null;
-    }
-    releaseWorktreeLock(task);
-    task.status = status;
-    task.finishedAt = Date.now();
-    if (errMsg && !task.error) task.error = errMsg;
-    persistTaskAsync(task);
-    for (const w of task.waiters) w();
-    task.waiters.clear();
-  };
-
-  const timeoutSec = params.timeout_seconds === undefined ? 300 : Math.max(0, Number(params.timeout_seconds) || 0);
-  if (timeoutSec > 0) {
-    task.timeoutHandle = setTimeout(() => {
-      if (task.status !== "running") return;
-      killProcessTree(child);
-      finish("timed_out", `Task timed out after ${timeoutSec}s`);
-    }, timeoutSec * 1000);
-    task.timeoutHandle.unref?.();
-  }
-
-  child.on("error", (err) => {
-    finish("failed", `Failed to spawn ${adapter.id}: ${err.message}`);
-  });
-
-  child.on("close", (code) => {
-    if (task.status === "cancelled") {
-      task.finishedAt = task.finishedAt || Date.now();
-      persistTaskAsync(task);
-      for (const w of task.waiters) w();
-      task.waiters.clear();
-      return;
-    }
-    if (typeof adapter.parseStreamLine === "function" && lineBuf.trim()) {
-      adapter.parseStreamLine(lineBuf.trim(), task);
-    }
-    if (typeof adapter.parseFinalStdout === "function") {
-      adapter.parseFinalStdout(rawStdout, task);
-    }
-    if (code === 0 && !task.error) {
-      finish("completed");
-    } else {
-      finish(
-        "failed",
-        task.error || `${adapter.id} exited with code ${code}${task.stderr ? `: ${task.stderr.trim()}` : ""}`
-      );
-    }
-  });
-
-  persistTaskAsync(task);
+  enqueueTask(task);
 
   if (params.wait_seconds) {
     await waitForTask(task, params.wait_seconds);
@@ -580,11 +642,298 @@ async function startTask(params) {
   return formatTask(task, { maxOutputChars: Math.max(0, Number(params.max_output_chars) || 0) });
 }
 
+// --- DAG Workflow Engine ---
+function validateDag(nodes) {
+  if (!Array.isArray(nodes) || nodes.length === 0) {
+    throw new Error("'tasks' must be a non-empty array of workflow nodes.");
+  }
+  const byId = new Map();
+  for (const n of nodes) {
+    const id = String(n.id || "").trim();
+    if (!id) throw new Error("Every workflow node requires a non-empty 'id'.");
+    if (byId.has(id)) throw new Error(`Duplicate workflow node id: '${id}'`);
+    byId.set(id, { ...n, id, depends_on: Array.isArray(n.depends_on) ? n.depends_on.map(String) : [] });
+  }
+  for (const n of byId.values()) {
+    for (const dep of n.depends_on) {
+      if (!byId.has(dep)) {
+        throw new Error(`Workflow node '${n.id}' depends on unknown node '${dep}'.`);
+      }
+    }
+  }
+  // Cycle detection via 3-color DFS
+  const color = new Map(); // 0=unvisited, 1=visiting, 2=visited
+  const dfs = (id) => {
+    color.set(id, 1);
+    for (const dep of byId.get(id).depends_on) {
+      const c = color.get(dep) || 0;
+      if (c === 1) throw new Error(`Circular dependency detected involving node '${dep}'.`);
+      if (c === 0) dfs(dep);
+    }
+    color.set(id, 2);
+  };
+  for (const id of byId.keys()) {
+    if (!color.get(id)) dfs(id);
+  }
+  return byId;
+}
+
+function interpolatePrompt(template, nodeStates) {
+  return template.replace(/\{\{\s*([a-zA-Z0-9._-]+)\.(output|session_id)\s*\}\}/g, (match, nodeId, field) => {
+    const st = nodeStates.get(nodeId);
+    if (!st) return match;
+    if (field === "output") return (st.output || "").trim();
+    if (field === "session_id") return st.sessionId || "";
+    return match;
+  });
+}
+
+function formatWorkflow(wf) {
+  const nodes = {};
+  for (const [id, st] of wf.nodeStates.entries()) {
+    nodes[id] = {
+      status: st.status,
+      provider: st.spec.provider,
+      task_id: st.taskId || null,
+      depends_on: st.spec.depends_on,
+      output: st.output || "",
+      error: st.error || null,
+    };
+  }
+  return {
+    workflow_id: wf.id,
+    name: wf.name,
+    status: wf.status,
+    elapsed_ms: (wf.finishedAt || Date.now()) - wf.startedAt,
+    nodes,
+  };
+}
+
+async function runWorkflow(params) {
+  const byId = validateDag(params.tasks);
+  const wfId = `wf_${crypto.randomBytes(4).toString("hex")}`;
+  const nodeStates = new Map();
+
+  for (const [id, spec] of byId.entries()) {
+    nodeStates.set(id, {
+      spec,
+      status: "pending", // pending | running | completed | failed | skipped
+      taskId: null,
+      output: "",
+      sessionId: null,
+      error: null,
+    });
+  }
+
+  const wf = {
+    id: wfId,
+    name: params.name ? String(params.name) : wfId,
+    status: "running",
+    startedAt: Date.now(),
+    finishedAt: null,
+    nodeStates,
+    waiters: new Set(),
+  };
+  workflows.set(wfId, wf);
+
+  const checkDone = () => {
+    const allTerminal = [...nodeStates.values()].every((s) => isTerminalStatus(s.status));
+    if (!allTerminal) return;
+    const anyFailed = [...nodeStates.values()].some(
+      (s) => s.status === "failed" || s.status === "timed_out" || s.status === "cancelled"
+    );
+    wf.status = anyFailed ? "failed" : "completed";
+    wf.finishedAt = Date.now();
+    for (const w of wf.waiters) w();
+    wf.waiters.clear();
+  };
+
+  const scheduleReady = () => {
+    // 1. Cascade skip for nodes whose dependencies failed/skipped
+    let skippedAny = true;
+    while (skippedAny) {
+      skippedAny = false;
+      for (const st of nodeStates.values()) {
+        if (st.status !== "pending") continue;
+        const failedDep = st.spec.depends_on.find((d) => {
+          const ds = nodeStates.get(d).status;
+          return ds === "failed" || ds === "timed_out" || ds === "cancelled" || ds === "skipped";
+        });
+        if (failedDep && st.spec.continue_on_error !== true) {
+          st.status = "skipped";
+          st.error = `Skipped because dependency '${failedDep}' did not succeed.`;
+          skippedAny = true;
+        }
+      }
+    }
+
+    // 2. Launch all pending nodes whose dependencies are all completed
+    for (const st of nodeStates.values()) {
+      if (st.status !== "pending") continue;
+      const depsReady = st.spec.depends_on.every((d) => {
+        const ds = nodeStates.get(d).status;
+        return ds === "completed" || (st.spec.continue_on_error === true && isTerminalStatus(ds));
+      });
+      if (!depsReady) continue;
+
+      st.status = "running";
+      const resolvedPrompt = interpolatePrompt(String(st.spec.prompt || ""), nodeStates);
+      void startTask({
+        ...st.spec,
+        prompt: resolvedPrompt,
+        wait_seconds: 0,
+      })
+        .then((res) => {
+          st.taskId = res.task_id;
+          const t = tasks.get(res.task_id);
+          const onEnd = (finishedTask) => {
+            st.status = finishedTask.status;
+            st.output = finishedTask.textParts.join("");
+            st.sessionId = finishedTask.sessionId;
+            st.error = finishedTask.error;
+            scheduleReady();
+          };
+          if (t && !isTerminalStatus(t.status)) {
+            t.onTerminal.add(onEnd);
+          } else if (t) {
+            onEnd(t);
+          }
+        })
+        .catch((err) => {
+          st.status = "failed";
+          st.error = err instanceof Error ? err.message : String(err);
+          scheduleReady();
+        });
+    }
+
+    checkDone();
+  };
+
+  scheduleReady();
+
+  const waitSec = Math.max(0, Math.min(60, Number(params.wait_seconds) || 0));
+  if (waitSec > 0 && wf.status === "running") {
+    await new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        wf.waiters.delete(done);
+        resolve();
+      }, waitSec * 1000);
+      wf.waiters.add(done);
+    });
+  }
+
+  return formatWorkflow(wf);
+}
+
+async function getWorkflow(params) {
+  const id = String(params.workflow_id || "").trim();
+  const wf = workflows.get(id);
+  if (!wf) throw new Error(`Unknown workflow_id: ${id}`);
+
+  const waitSec = Math.max(0, Math.min(60, Number(params.wait_seconds) || 0));
+  if (waitSec > 0 && wf.status === "running") {
+    await new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        wf.waiters.delete(done);
+        resolve();
+      }, waitSec * 1000);
+      wf.waiters.add(done);
+    });
+  }
+
+  return formatWorkflow(wf);
+}
+
+function getWorkerStats() {
+  const byProvider = {};
+  for (const task of tasks.values()) {
+    if (!byProvider[task.provider]) {
+      byProvider[task.provider] = {
+        total: 0,
+        completed: 0,
+        failed: 0,
+        timed_out: 0,
+        cancelled: 0,
+        running: 0,
+        queued: 0,
+        total_retries: 0,
+        total_elapsed_ms: 0,
+        finished_count: 0,
+        total_input_tokens: 0,
+        total_output_tokens: 0,
+        total_cache_read_tokens: 0,
+        total_cost_usd: 0,
+      };
+    }
+    const p = byProvider[task.provider];
+    p.total++;
+    if (p[task.status] !== undefined) p[task.status]++;
+    if (task.attempts > 1) p.total_retries += task.attempts - 1;
+    if (task.finishedAt && task.startedAt) {
+      p.total_elapsed_ms += task.finishedAt - task.startedAt;
+      p.finished_count++;
+    }
+    if (task.tokens) {
+      p.total_input_tokens += task.tokens.input || 0;
+      p.total_output_tokens += task.tokens.output || 0;
+      p.total_cache_read_tokens += task.tokens.cache?.read || 0;
+    }
+    p.total_cost_usd += task.cost || 0;
+  }
+
+  const providers = {};
+  for (const [name, p] of Object.entries(byProvider)) {
+    const terminal = p.completed + p.failed + p.timed_out + p.cancelled;
+    providers[name] = {
+      total: p.total,
+      completed: p.completed,
+      failed: p.failed,
+      timed_out: p.timed_out,
+      cancelled: p.cancelled,
+      running: p.running,
+      queued: p.queued,
+      success_rate: terminal > 0 ? Number(((p.completed / terminal) * 100).toFixed(1)) : null,
+      avg_elapsed_ms: p.finished_count > 0 ? Math.round(p.total_elapsed_ms / p.finished_count) : null,
+      total_retries: p.total_retries,
+      total_input_tokens: p.total_input_tokens,
+      total_output_tokens: p.total_output_tokens,
+      total_cache_read_tokens: p.total_cache_read_tokens,
+      total_cost_usd: Number(p.total_cost_usd.toFixed(6)),
+    };
+  }
+
+  return {
+    active_running: activeRunningCount,
+    queued_count: pendingQueue.length,
+    max_concurrent: MAX_CONCURRENT,
+    active_worktree_locks: worktreeLocks.size,
+    workflows_count: workflows.size,
+    providers,
+  };
+}
+
 async function getTask(params) {
   const id = String(params.task_id || "").trim();
   const task = tasks.get(id);
   if (!task) {
-    // Fallback to persisted JSON snapshot (survives IDE restarts)
     const logPath = getTaskLogPath(id);
     if (logPath && fs.existsSync(logPath)) {
       try {
@@ -610,10 +959,12 @@ function listTasks(params) {
       task_id: task.id,
       provider: task.provider,
       status: task.status,
+      priority: task.priority,
+      attempts: task.attempts,
       model: task.model,
       session_id: task.sessionId,
       worktree: task.worktree,
-      elapsed_ms: (task.finishedAt || Date.now()) - task.startedAt,
+      elapsed_ms: task.startedAt ? (task.finishedAt || Date.now()) - task.startedAt : 0,
       prompt_preview: task.promptPreview,
     });
   }
@@ -624,28 +975,44 @@ function cancelTask(params) {
   const id = String(params.task_id || "").trim();
   const task = tasks.get(id);
   if (!task) throw new Error(`Unknown task_id: ${id}`);
-  if (task.status !== "running") {
-    return { task_id: id, status: task.status, message: "Task is not running." };
+  if (isTerminalStatus(task.status)) {
+    return { task_id: id, status: task.status, message: "Task is already finished." };
   }
+  const wasRunning = task.status === "running";
   if (task.timeoutHandle) {
     clearTimeout(task.timeoutHandle);
     task.timeoutHandle = null;
   }
+  if (task.retryHandle) {
+    clearTimeout(task.retryHandle);
+    task.retryHandle = null;
+  }
+  const qIdx = pendingQueue.indexOf(task);
+  if (qIdx !== -1) pendingQueue.splice(qIdx, 1);
+
   releaseWorktreeLock(task);
   task.status = "cancelled";
   task.finishedAt = Date.now();
-  killProcessTree(task.child);
+  if (wasRunning) {
+    activeRunningCount = Math.max(0, activeRunningCount - 1);
+    killProcessTree(task.child);
+  }
   persistTaskAsync(task);
   for (const w of task.waiters) w();
   task.waiters.clear();
+  for (const hook of task.onTerminal) hook(task);
+  task.onTerminal.clear();
+  drainQueue();
   return { task_id: id, status: "cancelled" };
 }
+
+const PROVIDER_ENUM = ["opencode", "antigravity", "claude-code", "gemini-cli", "codex", "cursor", "aider"];
 
 const TOOLS = [
   {
     name: "worker_list_providers",
     description:
-      "Auto-detect all supported local AI CLI coding agents on this machine (opencode, antigravity, claude-code, gemini-cli, codex, cursor, aider). Cached 60s for <1ms lookups.",
+      "Auto-detect all 7 supported local AI CLI coding agents on this machine and report host-client status, exclusions, and capabilities.",
     inputSchema: {
       type: "object",
       properties: {
@@ -655,182 +1022,179 @@ const TOOLS = [
   },
   {
     name: "worker_service_status",
-    description:
-      "Check or warm up the background daemon for a provider that uses one (e.g. 'opencode'). Providers without a daemon report ready-on-demand status.",
+    description: "Check or warm up the background daemon for a provider that uses one (e.g. 'opencode').",
     inputSchema: {
       type: "object",
       required: ["provider"],
       properties: {
-        provider: {
-          type: "string",
-          enum: ["opencode", "antigravity", "claude-code", "gemini-cli", "codex", "cursor", "aider"],
-          description: "Target CLI provider ID.",
-        },
-        ensure_running: {
-          type: "boolean",
-          description: "Start the provider's background daemon if applicable and currently stopped.",
-          default: false,
-        },
+        provider: { type: "string", enum: PROVIDER_ENUM },
+        ensure_running: { type: "boolean", default: false },
       },
     },
   },
   {
     name: "worker_list_models",
-    description:
-      "List available models for a CLI provider that supports model discovery (e.g. 'opencode', 'antigravity').",
+    description: "List available models for a CLI provider that supports model discovery (e.g. 'opencode', 'antigravity').",
     inputSchema: {
       type: "object",
       required: ["provider"],
       properties: {
-        provider: {
-          type: "string",
-          enum: ["opencode", "antigravity", "claude-code", "gemini-cli", "codex", "cursor", "aider"],
-          description: "Provider ID.",
-        },
-        filter: { type: "string", description: "Optional case-insensitive substring filter." },
-        refresh: { type: "boolean", description: "Bypass the 60s cache.", default: false },
+        provider: { type: "string", enum: PROVIDER_ENUM },
+        filter: { type: "string" },
+        refresh: { type: "boolean", default: false },
       },
     },
   },
   {
     name: "worker_start_task",
     description:
-      "Start an asynchronous worker task on ANY installed AI CLI. Returns task_id immediately (~10ms) for parallel fan-out, with optional git worktree isolation (auto-links node_modules/.venv/.env) and session continuation.",
+      "Start an asynchronous worker task on ANY installed AI CLI with priority concurrency queuing, auto-retry, git worktree locking, and session continuation.",
     inputSchema: {
       type: "object",
       required: ["provider", "prompt"],
       properties: {
-        provider: {
-          type: "string",
-          enum: ["opencode", "antigravity", "claude-code", "gemini-cli", "codex", "cursor", "aider"],
-          description: "Target CLI worker provider.",
+        provider: { type: "string", enum: PROVIDER_ENUM },
+        prompt: { type: "string" },
+        model: { type: "string" },
+        cwd: { type: "string" },
+        session_id: { type: "string" },
+        worktree: { type: "string" },
+        link_deps: { type: "boolean", default: true },
+        copy_env: { type: "boolean", default: false },
+        priority: { type: "number", description: "Queue priority (higher runs first, default 0).", default: 0 },
+        max_retries: { type: "number", description: "Automatic retry count on failure/timeout (0-3, default 0).", default: 0 },
+        retry_delay_ms: { type: "number", description: "Base exponential backoff delay in ms (default 500).", default: 500 },
+        auto_approve: { type: "boolean", default: false },
+        allow_self: { type: "boolean", default: false },
+        wait_seconds: { type: "number", default: 0 },
+        timeout_seconds: { type: "number", default: 300 },
+        max_output_chars: { type: "number", default: 0 },
+      },
+    },
+  },
+  {
+    name: "worker_run_workflow",
+    description:
+      "Execute a multi-agent Dependency Graph (DAG) workflow across multiple CLIs. Independent nodes run in parallel; downstream nodes wait for depends_on and automatically interpolate {{nodeId.output}} and {{nodeId.session_id}} into their prompts.",
+    inputSchema: {
+      type: "object",
+      required: ["tasks"],
+      properties: {
+        name: { type: "string", description: "Optional human-readable workflow name." },
+        wait_seconds: { type: "number", description: "Optional seconds (0-60) to wait for workflow completion.", default: 0 },
+        tasks: {
+          type: "array",
+          items: {
+            type: "object",
+            required: ["id", "provider", "prompt"],
+            properties: {
+              id: { type: "string", description: "Unique node ID inside this workflow (e.g. 'backend', 'frontend', 'review')." },
+              provider: { type: "string", enum: PROVIDER_ENUM },
+              prompt: { type: "string", description: "Task prompt; may reference upstream outputs via {{nodeId.output}}." },
+              depends_on: { type: "array", items: { type: "string" }, description: "Upstream node IDs that must complete first." },
+              model: { type: "string" },
+              cwd: { type: "string" },
+              worktree: { type: "string" },
+              priority: { type: "number", default: 0 },
+              max_retries: { type: "number", default: 0 },
+              auto_approve: { type: "boolean", default: false },
+              timeout_seconds: { type: "number", default: 300 },
+              continue_on_error: { type: "boolean", default: false },
+            },
+          },
         },
-        prompt: { type: "string", description: "Clear, self-contained task instruction for the worker." },
-        model: { type: "string", description: "Model name/alias for the chosen provider (required for opencode; optional for others)." },
-        cwd: { type: "string", description: "Absolute working directory for the worker." },
-        session_id: { type: "string", description: "Optional session/conversation ID from a previous task to continue with review feedback." },
-        worktree: { type: "string", description: "Optional git worktree name to isolate parallel edits across workers." },
-        link_deps: {
-          type: "boolean",
-          description: "When creating a git worktree, automatically junction/symlink node_modules & .venv (default true).",
-          default: true,
-        },
-        copy_env: {
-          type: "boolean",
-          description: "Opt-in to copy .env/.env.local into a new git worktree (default false for secret isolation).",
-          default: false,
-        },
-        auto_approve: {
-          type: "boolean",
-          description: "Allow the worker to edit files / run commands without interactive prompts. Keep false for read-only analysis.",
-          default: false,
-        },
-        allow_self: {
-          type: "boolean",
-          description: "Override the self-invocation guard when the target provider matches the host MCP client (default false).",
-          default: false,
-        },
-        wait_seconds: { type: "number", description: "Optional seconds (0-60) to wait before returning. Use 0 for parallel fan-out.", default: 0 },
-        timeout_seconds: {
-          type: "number",
-          description: "Hard wall-clock timeout in seconds before terminating a stuck worker (default: 300; 0 = unlimited).",
-          default: 300,
-        },
-        max_output_chars: {
-          type: "number",
-          description: "Optional max characters to return in output (0 = unlimited). Truncated responses include log_path.",
-          default: 0,
-        },
+      },
+    },
+  },
+  {
+    name: "worker_get_workflow",
+    description: "Get status and per-node outputs of a DAG workflow started by worker_run_workflow.",
+    inputSchema: {
+      type: "object",
+      required: ["workflow_id"],
+      properties: {
+        workflow_id: { type: "string" },
+        wait_seconds: { type: "number", default: 0 },
       },
     },
   },
   {
     name: "worker_get_task",
-    description:
-      "Get the status, output, session_id, token usage, and tool events of a single worker task. Optionally wait up to wait_seconds (max 60).",
+    description: "Get status, output, session_id, tokens, and tool events of a single worker task.",
     inputSchema: {
       type: "object",
       required: ["task_id"],
       properties: {
-        task_id: { type: "string", description: "Task ID returned by worker_start_task." },
-        wait_seconds: { type: "number", description: "Seconds (0-60) to wait for completion.", default: 0 },
-        max_output_chars: {
-          type: "number",
-          description: "Optional max characters to return in output (0 = unlimited).",
-          default: 0,
-        },
+        task_id: { type: "string" },
+        wait_seconds: { type: "number", default: 0 },
+        max_output_chars: { type: "number", default: 0 },
       },
     },
   },
   {
     name: "worker_wait_tasks",
-    description:
-      "Wait for multiple parallel worker tasks in a single MCP call (mode='all' waits for every task; mode='any' returns as soon as the first task finishes). Eliminates repeated polling round-trips.",
+    description: "Wait for multiple parallel worker tasks in a single MCP call (mode='all' or 'any').",
     inputSchema: {
       type: "object",
       required: ["task_ids"],
       properties: {
-        task_ids: {
-          type: "array",
-          items: { type: "string" },
-          description: "List of task IDs to wait on.",
-        },
-        mode: {
-          type: "string",
-          enum: ["all", "any"],
-          description: "Wait for 'all' tasks or return as soon as 'any' task finishes (default: 'all').",
-          default: "all",
-        },
-        wait_seconds: { type: "number", description: "Max seconds (0-60) to wait (default: 25).", default: 25 },
-        max_output_chars: { type: "number", description: "Optional max output chars per task (0 = unlimited).", default: 0 },
+        task_ids: { type: "array", items: { type: "string" } },
+        mode: { type: "string", enum: ["all", "any"], default: "all" },
+        wait_seconds: { type: "number", default: 25 },
+        max_output_chars: { type: "number", default: 0 },
       },
     },
   },
   {
     name: "worker_list_tasks",
-    description: "List all worker tasks started in this MCP session (across all providers).",
+    description: "List all worker tasks started in this MCP session.",
     inputSchema: {
       type: "object",
       properties: {
-        provider: { type: "string", description: "Optional provider filter." },
-        status: {
-          type: "string",
-          enum: ["running", "completed", "failed", "cancelled", "timed_out"],
-          description: "Optional status filter.",
-        },
+        provider: { type: "string" },
+        status: { type: "string", enum: ["queued", "running", "completed", "failed", "cancelled", "timed_out"] },
       },
     },
   },
   {
     name: "worker_cancel_task",
-    description: "Cancel and terminate a running worker task.",
+    description: "Cancel a queued or running worker task.",
     inputSchema: {
       type: "object",
       required: ["task_id"],
       properties: {
-        task_id: { type: "string", description: "Task ID to cancel." },
+        task_id: { type: "string" },
       },
     },
   },
   {
     name: "worker_cleanup_worktree",
-    description:
-      "Cleanly remove a temporary git worktree created for parallel worker edits (safely unlinks node_modules/.venv junctions first, runs git worktree remove & prune, and optionally deletes the worker/<name> branch).",
+    description: "Safely remove a temporary git worktree (blocked if an active task still holds its lock).",
     inputSchema: {
       type: "object",
       required: ["worktree"],
       properties: {
-        worktree: { type: "string", description: "Worktree name passed to worker_start_task." },
-        cwd: { type: "string", description: "Path inside the git repository (defaults to server cwd)." },
-        delete_branch: {
-          type: "boolean",
-          description: "Also delete the temporary worker/<name> git branch (default false).",
-          default: false,
-        },
+        worktree: { type: "string" },
+        cwd: { type: "string" },
+        delete_branch: { type: "boolean", default: false },
       },
     },
   },
+  {
+    name: "worker_stats",
+    description: "Return per-provider observability metrics: success rate, average latency, retries, token usage, cost, and active queue/concurrency state.",
+    inputSchema: { type: "object", properties: {} },
+  },
 ];
+
+const SERVER_INSTRUCTIONS = [
+  "You are the Lead orchestrating local AI CLI workers via cli-orchestrator-mcp v3.",
+  "1. Call worker_list_providers first to see which CLIs are installed and available_as_worker=true (never invoke is_host_client=true).",
+  "2. For independent parallel jobs, use worker_start_task(..., wait_seconds: 0) + worker_wait_tasks. For multi-stage pipelines (e.g. build -> integrate -> review), use worker_run_workflow with depends_on and {{nodeId.output}}.",
+  "3. When 2+ workers edit the same git repo concurrently, pass distinct worktree names and clean up afterwards with worker_cleanup_worktree.",
+  "4. Keep auto_approve=false for read-only reviews and copy_env=false unless explicitly needed.",
+  "5. Check worker_stats for provider latency/reliability, verify outputs/git diff as Lead, and iterate via session_id.",
+].join("\n");
 
 function send(msg) {
   process.stdout.write(JSON.stringify(msg) + "\n");
@@ -847,20 +1211,10 @@ async function handleRequest(msg) {
   if (id === undefined || id === null) return;
 
   try {
-const SERVER_INSTRUCTIONS = [
-  "You are the Lead orchestrating local AI CLI workers via cli-orchestrator-mcp.",
-  "1. Call worker_list_providers first to see which CLIs are installed and available_as_worker=true (never invoke is_host_client=true).",
-  "2. Fan out independent tasks in parallel using worker_start_task(..., wait_seconds: 0), then collect them in one call with worker_wait_tasks.",
-  "3. When 2+ workers edit the same git repo concurrently, pass a distinct worktree name to each editing worker, and clean up afterwards with worker_cleanup_worktree.",
-  "4. Keep auto_approve=false for read-only reviews; ask user confirmation before setting auto_approve=true directly on an active branch without a worktree.",
-  "5. Verify outputs/git diff as Lead, and iterate on revisions by passing session_id back to worker_start_task.",
-].join("\n");
-
     if (method === "initialize") {
       if (!hostProvider && params?.clientInfo?.name) {
         hostProvider = detectHostProvider(params.clientInfo.name);
       }
-      // Proactive non-blocking warm-up of installed daemons so first task has zero cold-start
       warmUpInstalledDaemons();
       sendResult(id, {
         protocolVersion: params?.protocolVersion || "2025-03-26",
@@ -899,6 +1253,7 @@ const SERVER_INSTRUCTIONS = [
             host_provider: hostProvider,
             recursion_depth: CURRENT_DEPTH,
             max_depth: MAX_DEPTH,
+            max_concurrent: MAX_CONCURRENT,
             providers,
           };
           break;
@@ -934,6 +1289,12 @@ const SERVER_INSTRUCTIONS = [
         case "worker_start_task":
           data = await startTask(args);
           break;
+        case "worker_run_workflow":
+          data = await runWorkflow(args);
+          break;
+        case "worker_get_workflow":
+          data = await getWorkflow(args);
+          break;
         case "worker_get_task":
           data = await getTask(args);
           break;
@@ -948,6 +1309,9 @@ const SERVER_INSTRUCTIONS = [
           break;
         case "worker_cleanup_worktree":
           data = await cleanupWorktree(args);
+          break;
+        case "worker_stats":
+          data = getWorkerStats();
           break;
         default:
           sendError(id, -32601, `Unknown tool: ${toolName}`);
@@ -977,10 +1341,11 @@ async function runDoctor() {
   const providers = listProviders(true);
   const installed = providers.filter((p) => p.installed);
   console.log(`\n${SERVER_INFO.name} v${SERVER_INFO.version} — Environment Doctor\n`);
-  console.log(`  Node.js:   ${process.version}`);
-  console.log(`  Platform:  ${process.platform} (${process.arch})`);
-  console.log(`  Tasks dir: ${TASKS_DIR || "(in-memory only)"}`);
-  console.log(`  Detected:  ${installed.length} of ${providers.length} CLI providers\n`);
+  console.log(`  Node.js:        ${process.version}`);
+  console.log(`  Platform:       ${process.platform} (${process.arch})`);
+  console.log(`  Tasks dir:      ${TASKS_DIR || "(in-memory only)"}`);
+  console.log(`  Max concurrent: ${MAX_CONCURRENT}`);
+  console.log(`  Detected:       ${installed.length} of ${providers.length} CLI providers\n`);
 
   for (const p of providers) {
     const badge = p.installed ? "[INSTALLED]" : "[not found]";
@@ -1005,7 +1370,7 @@ if (cliArgs.includes("--version") || cliArgs.includes("-v")) {
   console.log(`${SERVER_INFO.name} v${SERVER_INFO.version}`);
   process.exit(0);
 } else if (cliArgs.includes("--help") || cliArgs.includes("-h")) {
-  console.log(`${SERVER_INFO.name} v${SERVER_INFO.version} — Universal Multi-CLI Async MCP Server\n`);
+  console.log(`${SERVER_INFO.name} v${SERVER_INFO.version} — Universal Multi-CLI Orchestration Engine\n`);
   console.log("Usage:");
   console.log("  cli-orchestrator-mcp            Start MCP server over stdio (default)");
   console.log("  cli-orchestrator-mcp --doctor   Check installed local AI CLIs and environment");
