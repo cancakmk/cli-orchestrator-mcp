@@ -12,7 +12,7 @@
 
 `cli-orchestrator-mcp` is a **vendor-neutral, zero-dependency, asynchronous task-based MCP server** with a pluggable adapter architecture. Any IDE (**Antigravity, Claude Code, Cursor, VS Code, Windsurf, Cline / Roo Code, Zed**) can simultaneously dispatch tasks across **7 major local CLI agents** (**OpenCode, Antigravity CLI, Claude Code, Gemini CLI, OpenAI Codex, Cursor Agent CLI, and Aider**) with automatic `git worktree` isolation and stateful `session_id` continuation.
 
-[Architecture](#architecture-hub-and-spoke-multi-ide-control) • [Supported CLIs](#supported-cli-workers-7-adapters) • [Benchmarks](#benchmarks-direct-cli-vs-cli-orchestrator-mcp) • [Tools](#mcp-tool-reference) • [Quick Start](#quick-start-zero-clone-via-npx) • [Lead Skill](#lead-orchestration-skill)
+[Architecture](#architecture-hub-and-spoke-multi-ide-control) • [Supported CLIs](#supported-cli-workers-7-adapters) • [Benchmarks](#benchmarks-direct-cli-vs-cli-orchestrator-mcp) • [Tools](#mcp-tool-reference) • [Quick Start](#quick-start-zero-clone-via-npx) • [Lead Skill](#lead-orchestration-skill-optional)
 
 ---
 
@@ -136,10 +136,12 @@ BENCH_MODEL=opencode/claude-fable-5-2 npm run bench
 }
 ```
 
-### Built-in Performance Optimizations (v2.1)
+### Built-in Performance & Orchestration Highlights
+- **DAG pipelines (`worker_run_workflow`):** Run parallel stages with `depends_on`, `{{nodeId.output}}` interpolation, cycle detection, and automatic downstream skip-on-failure.
+- **Priority concurrency queue & auto-retry:** Cap concurrent workers via `CLI_ORCHESTRATOR_MAX_CONCURRENT`, prioritize urgent tasks with `priority`, and recover automatically with `max_retries`.
 - **Batch collection (`worker_wait_tasks`):** Collect N parallel workers in 1 round-trip (`mode: "all"` or `"any"`) instead of polling each task individually.
 - **Proactive daemon warm-up:** Automatically warms up installed background daemons on MCP `initialize` so the first task hits zero cold-start latency.
-- **Zero-reinstall worktrees (`link_deps: true`):** Automatically creates OS-native junctions/symlinks for `node_modules` & `.venv` and copies `.env`/`.env.local` into new worktrees.
+- **Zero-reinstall worktrees (`link_deps: true`):** Automatically creates OS-native junctions/symlinks for `node_modules` & `.venv` (while keeping `.env` files isolated unless `copy_env: true` is opted in).
 - **Non-blocking I/O & caching:** Async `fs.promises` task snapshots + 60s provider/model discovery caches keep the JSON-RPC loop unblocked.
 - **Lead context protection (`max_output_chars`):** Cap huge worker logs inline while returning `log_path` to inspect full output on demand.
 
@@ -236,13 +238,16 @@ For deeper customization, you can also copy [`skills/cli-orchestrator-lead/SKILL
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `CLI_ORCHESTRATOR_TASKS_DIR` | `~/.cli-orchestrator-mcp/tasks` | Directory where task JSON snapshots are persisted (falls back to `os.tmpdir()`). |
+| `CLI_ORCHESTRATOR_MAX_CONCURRENT` | `4` | Maximum number of workers running simultaneously (extra tasks enter `queued` priority order). |
+| `CLI_ORCHESTRATOR_MAX_STDOUT_BYTES` | `4194304` (4 MB) | In-memory `stdout` cap per worker to prevent OOM (`memory_capped: true`). |
+| `CLI_ORCHESTRATOR_MAX_STDERR_BYTES` | `524288` (512 KB) | In-memory `stderr` ring-buffer cap per worker. |
 | `CLI_ORCHESTRATOR_EXCLUDE` | *(none)* | Comma-separated provider IDs to disable (e.g. `claude-code,aider`). |
 | `CLI_ORCHESTRATOR_HOST` | Auto-detected | Optional explicit host client ID override for the self-invocation guard. |
 | `CLI_ORCHESTRATOR_MAX_DEPTH` | `1` | Maximum nesting depth (`CLI_ORCHESTRATOR_DEPTH`) before recursion is blocked. |
 | `OPENCODE_BIN`, `AGY_BIN`, `CLAUDE_BIN`, `GEMINI_BIN`, `CODEX_BIN`, `CURSOR_BIN`, `AIDER_BIN` | Auto-detected | Optional explicit binary path override per CLI provider. |
 | `BENCH_MODEL` | `opencode-go/deepseek-v4.1-flash` | Model used by `npm run bench` for OpenCode runs. |
 
-## Security, Reliability & Recursion Guard (v2.3)
+## Security, Reliability & Recursion Guard
 
 - **Zero credentials stored & secret isolation:** Uses only your locally authenticated CLI sessions. New git worktrees link `node_modules`/`.venv` by default but **never copy `.env` files** unless `copy_env: true` is explicitly passed.
 - **Worktree concurrency locking:** Prevents two active workers from mutating the same `worktree` simultaneously and blocks `worker_cleanup_worktree` while a task still owns that worktree.
