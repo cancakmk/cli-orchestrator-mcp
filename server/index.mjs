@@ -109,6 +109,9 @@ function formatTask(task, { includeRawErrors = false, maxOutputChars = 0 } = {})
     result.log_path = getTaskLogPath(task.id);
   }
   if (task.error) result.error = task.error;
+  if (task.stderr && (task.status === "failed" || task.status === "running")) {
+    result.stderr_tail = task.stderr.trim().slice(-400);
+  }
   if (includeRawErrors && task.stderr) result.stderr = task.stderr;
   return result;
 }
@@ -279,6 +282,38 @@ async function cleanupWorktree(params) {
   };
 }
 
+function killProcessTree(child) {
+  const pid = child?.pid;
+  if (!pid) return;
+  if (process.platform === "win32") {
+    spawn("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true });
+  } else {
+    try {
+      child.kill("SIGTERM");
+    } catch {}
+  }
+}
+
+function shutdownRunningTasks() {
+  for (const task of tasks.values()) {
+    if (task.status === "running") {
+      if (task.timeoutHandle) clearTimeout(task.timeoutHandle);
+      task.status = "cancelled";
+      task.finishedAt = Date.now();
+      killProcessTree(task.child);
+    }
+  }
+}
+
+process.on("SIGINT", () => {
+  shutdownRunningTasks();
+  process.exit(0);
+});
+process.on("SIGTERM", () => {
+  shutdownRunningTasks();
+  process.exit(0);
+});
+
 async function startTask(params) {
   if (CURRENT_DEPTH >= MAX_DEPTH) {
     throw new Error(
@@ -401,6 +436,10 @@ async function startTask(params) {
 
   const finish = (status, errMsg = null) => {
     if (task.status !== "running") return;
+    if (task.timeoutHandle) {
+      clearTimeout(task.timeoutHandle);
+      task.timeoutHandle = null;
+    }
     task.status = status;
     task.finishedAt = Date.now();
     if (errMsg && !task.error) task.error = errMsg;
@@ -408,6 +447,16 @@ async function startTask(params) {
     for (const w of task.waiters) w();
     task.waiters.clear();
   };
+
+  const timeoutSec = params.timeout_seconds === undefined ? 300 : Math.max(0, Number(params.timeout_seconds) || 0);
+  if (timeoutSec > 0) {
+    task.timeoutHandle = setTimeout(() => {
+      if (task.status !== "running") return;
+      killProcessTree(child);
+      finish("failed", `Task timed out after ${timeoutSec}s`);
+    }, timeoutSec * 1000);
+    task.timeoutHandle.unref?.();
+  }
 
   child.on("error", (err) => {
     finish("failed", `Failed to spawn ${adapter.id}: ${err.message}`);
@@ -449,7 +498,16 @@ async function startTask(params) {
 async function getTask(params) {
   const id = String(params.task_id || "").trim();
   const task = tasks.get(id);
-  if (!task) throw new Error(`Unknown task_id: ${id}`);
+  if (!task) {
+    // Fallback to persisted JSON snapshot (survives IDE restarts)
+    const logPath = getTaskLogPath(id);
+    if (logPath && fs.existsSync(logPath)) {
+      try {
+        return JSON.parse(fs.readFileSync(logPath, "utf8"));
+      } catch {}
+    }
+    throw new Error(`Unknown task_id: ${id}`);
+  }
   if (params.wait_seconds) {
     await waitForTask(task, params.wait_seconds);
   }
@@ -587,6 +645,11 @@ const TOOLS = [
           default: false,
         },
         wait_seconds: { type: "number", description: "Optional seconds (0-60) to wait before returning. Use 0 for parallel fan-out.", default: 0 },
+        timeout_seconds: {
+          type: "number",
+          description: "Hard wall-clock timeout in seconds before terminating a stuck worker (default: 300; 0 = unlimited).",
+          default: 300,
+        },
         max_output_chars: {
           type: "number",
           description: "Optional max characters to return in output (0 = unlimited). Truncated responses include log_path.",

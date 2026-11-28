@@ -1,5 +1,6 @@
 # cli-orchestrator-mcp
 
+[![CI](https://github.com/cancakmk/cli-orchestrator-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/cancakmk/cli-orchestrator-mcp/actions/workflows/ci.yml)
 [![Version](https://img.shields.io/badge/Version-2.2.0-blue.svg)](package.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D18-339933.svg)](https://nodejs.org/)
@@ -43,15 +44,15 @@ flowchart LR
 
 Call `worker_list_providers` to auto-detect which CLIs are installed on your machine:
 
-| Provider ID | CLI Tool | Session Resume | Model List | Worktree Isolation | Env Override |
-| :--- | :--- | :---: | :---: | :---: | :--- |
-| `opencode` | **OpenCode CLI** (`opencode`) | `--session` | `opencode models` | Native `--worktree` | `OPENCODE_BIN` |
-| `antigravity` | **Antigravity CLI** (`agy`) | `--conversation` | `agy models` | Auto git worktree | `AGY_BIN` |
-| `claude-code` | **Claude Code CLI** (`claude`) | `--resume` | Hint/alias | Auto git worktree | `CLAUDE_BIN` |
-| `gemini-cli` | **Gemini CLI** (`gemini`) | `--resume` | Hint/alias | Auto git worktree | `GEMINI_BIN` |
-| `codex` | **OpenAI Codex CLI** (`codex`) | Thread ID | Hint/alias | Auto git worktree | `CODEX_BIN` |
-| `cursor` | **Cursor Agent CLI** (`cursor-agent` / `agent`) | `--resume` | Hint/alias | Auto git worktree | `CURSOR_BIN` |
-| `aider` | **Aider CLI** (`aider`) | — | Hint/alias | Auto git worktree | `AIDER_BIN` |
+| Provider ID | CLI Tool | Status | Session Resume | Model List | Worktree Isolation | Env Override |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| `opencode` | **OpenCode CLI** (`opencode`) | Live Verified | `--session` | `opencode models` | Native `--worktree` | `OPENCODE_BIN` |
+| `antigravity` | **Antigravity CLI** (`agy`) | Live Verified | `--conversation` | `agy models` | Auto git worktree | `AGY_BIN` |
+| `claude-code` | **Claude Code CLI** (`claude`) | CLI Flags Verified | `--resume` | Hint/alias | Auto git worktree | `CLAUDE_BIN` |
+| `gemini-cli` | **Gemini CLI** (`gemini`) | CLI Flags Verified | `--resume` | Hint/alias | Auto git worktree | `GEMINI_BIN` |
+| `codex` | **OpenAI Codex CLI** (`codex`) | Beta *(PRs welcome)* | Thread ID | Hint/alias | Auto git worktree | `CODEX_BIN` |
+| `cursor` | **Cursor Agent CLI** (`cursor-agent` / `agent`) | Beta *(PRs welcome)* | `--resume` | Hint/alias | Auto git worktree | `CURSOR_BIN` |
+| `aider` | **Aider CLI** (`aider`) | Beta *(PRs welcome)* | — | Hint/alias | Auto git worktree | `AIDER_BIN` |
 
 ---
 
