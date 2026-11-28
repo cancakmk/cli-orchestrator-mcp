@@ -23,7 +23,8 @@
   },
   "scripts": {
     "start": "node server/index.mjs",
-    "test": "node test/smoke.mjs"
+    "test": "node test/smoke.mjs",
+    "bench": "node benchmarks/run.mjs"
   },
   "keywords": [
     "mcp",

@@ -79,6 +79,25 @@ claude mcp add opencode-workers -- node /absolute/path/to/opencode-workers-mcp/s
 
 Copy `skills/opencode-lead/SKILL.md` into your agent's skills directory (e.g., Antigravity, Claude Code, or Cursor) to teach your Lead agent model-tier selection, parallel `worktree` isolation, `session_id` iteration, and confirmation gates.
 
+## Benchmarks: Direct CLI vs `opencode-workers-mcp`
+
+Measured on Windows x64 (`Node v24.19.0`, `opencode-go/deepseek-v4.1-flash`) using `npm run bench` ([benchmarks/run.mjs](benchmarks/run.mjs)):
+
+| Scenario | Direct CLI (`--standalone`) | Direct CLI (warm service) | `opencode-workers-mcp` (Async Tasks) | Gain |
+| :--- | :---: | :---: | :---: | :--- |
+| **Single task** | 3,756 ms | 2,833 ms | **1,673 ms** | **2.24× faster** than cold CLI |
+| **3-task fan-out (total wall-clock)** | 10,914 ms | 4,700 ms | **1,997 ms** | **5.47× faster** than cold CLI / **2.35×** vs warm sequential |
+| **Lead blocking time (dispatch 3 tasks)** | 10,914 ms | 4,700 ms | **27 ms** | Non-blocking async dispatch |
+| **Multi-turn revision (`session_id`)** | — | — | **1,130 ms** | 7,552 cached vs 294 new input tokens (~96% cache hit) |
+
+Run the benchmark yourself on any model in your subscription:
+
+```bash
+npm run bench
+# or specify a model:
+BENCH_MODEL=opencode/claude-fable-5-2 npm run bench
+```
+
 ## Environment Variables
 
 | Variable | Description |
