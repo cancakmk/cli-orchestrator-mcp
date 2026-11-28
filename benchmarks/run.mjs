@@ -19,6 +19,7 @@
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -110,9 +111,13 @@ try {
     clientInfo: { name: "universal-bench", version: "2.0.0" },
   });
 
-  // 1. Provider discovery
+  // 1. Provider discovery (redact local home path before saving)
   const provRes = await mcp.call("worker_list_providers");
-  results.providers = provRes.providers;
+  const home = os.homedir();
+  results.providers = provRes.providers.map((p) => ({
+    ...p,
+    binary: p.binary ? p.binary.replace(home, "~") : null,
+  }));
   const installedIds = new Set(provRes.providers.filter((p) => p.installed).map((p) => p.provider));
   console.log("Installed CLIs:", [...installedIds].join(", "));
 
