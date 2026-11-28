@@ -1,4 +1,4 @@
-# opencode-workers-mcp (v2.0 — Universal Multi-CLI Workers)
+# cli-orchestrator-mcp
 
 [![Version](https://img.shields.io/badge/Version-2.0.0-blue.svg)](package.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -9,9 +9,9 @@
 
 **Let ANY MCP-compatible AI IDE act as the Lead, and orchestrate MULTIPLE local AI CLI coding agents in parallel.**
 
-`opencode-workers-mcp` v2.0 is a **zero-dependency, asynchronous task-based MCP server** with a pluggable adapter architecture. Any IDE (**Antigravity, Claude Code, Cursor, VS Code, Windsurf, Cline / Roo Code, Zed**) can simultaneously dispatch tasks across **7 major local CLI agents** (**OpenCode, Antigravity CLI, Claude Code, Gemini CLI, OpenAI Codex, Cursor Agent CLI, and Aider**) with automatic `git worktree` isolation and stateful `session_id` continuation.
+`cli-orchestrator-mcp` is a **vendor-neutral, zero-dependency, asynchronous task-based MCP server** with a pluggable adapter architecture. Any IDE (**Antigravity, Claude Code, Cursor, VS Code, Windsurf, Cline / Roo Code, Zed**) can simultaneously dispatch tasks across **7 major local CLI agents** (**OpenCode, Antigravity CLI, Claude Code, Gemini CLI, OpenAI Codex, Cursor Agent CLI, and Aider**) with automatic `git worktree` isolation and stateful `session_id` continuation.
 
-[Architecture](#architecture) • [Supported CLIs](#supported-cli-workers-7-adapters) • [Benchmarks](#benchmarks-direct-cli-vs-multi-cli-mcp) • [Tools](#mcp-tool-reference) • [IDE Setup](#ide-setup) • [Lead Skill](#lead-orchestration-skill)
+[Architecture](#architecture) • [Supported CLIs](#supported-cli-workers-7-adapters) • [Benchmarks](#benchmarks-direct-cli-vs-cli-orchestrator-mcp) • [Tools](#mcp-tool-reference) • [IDE Setup](#ide-setup) • [Lead Skill](#lead-orchestration-skill)
 
 ---
 
@@ -20,7 +20,7 @@
 ```mermaid
 flowchart LR
     Lead["Any Lead IDE\n(Antigravity / Cursor / Claude Code / VS Code / Windsurf)"]
-    MCP["opencode-workers-mcp v2.0\n(Async Task Registry + Git Worktree Manager)"]
+    MCP["cli-orchestrator-mcp\n(Async Task Registry + Git Worktree Manager)"]
     OC["OpenCode CLI\n(warm service daemon)"]
     AGY["Antigravity CLI (agy)\n(isolated worktree)"]
     CC["Claude Code CLI\n(isolated worktree)"]
@@ -33,9 +33,9 @@ flowchart LR
     MCP --> OTH
 ```
 
-- **1 Lead → N Different Workers:** Combine subscriptions on one machine (e.g., fast UI/boilerplate on OpenCode, deep architecture on Claude Code, second-opinion review on Antigravity or Gemini CLI) in a single parallel wave.
-- **Universal `git worktree` Isolation:** OpenCode uses native `--worktree`; for all other CLIs, the MCP server automatically creates and manages isolated git worktrees so concurrent edits never collide.
-- **Backwards Compatible:** Legacy `opencode_*` tool names remain supported alongside the new universal `worker_*` tools.
+- **1 Lead → N Different Workers:** Combine subscriptions on one machine (e.g., fast UI/boilerplate on one CLI, deep architecture on another, independent code review on a third) in a single parallel wave.
+- **Universal `git worktree` Isolation:** Providers with native worktree flags use them directly; for all other CLIs, the MCP server automatically creates and manages isolated git worktrees so concurrent edits never collide.
+- **100% Vendor-Neutral:** Pure `worker_*` tool surface with zero hardcoded providers or external npm dependencies.
 
 ---
 
@@ -55,7 +55,7 @@ Call `worker_list_providers` to auto-detect which CLIs are installed on your mac
 
 ---
 
-## Benchmarks: Direct CLI vs Multi-CLI MCP
+## Benchmarks: Direct CLI vs `cli-orchestrator-mcp`
 
 Measured live using `npm run bench` ([`benchmarks/run.mjs`](benchmarks/run.mjs) • raw data in [`benchmarks/latest-results.json`](benchmarks/latest-results.json)).
 
@@ -66,7 +66,7 @@ Measured live using `npm run bench` ([`benchmarks/run.mjs`](benchmarks/run.mjs) 
 
 ### 1. Parallel Fan-Out & Lead Blocking (Same-Provider & Cross-IDE)
 
-| Benchmark Scenario | Direct CLI (Cold / Seq) | Direct CLI (Warm / Seq) | `opencode-workers-mcp` (Async Parallel) | Lead Blocking (Dispatch) | Measured Speedup |
+| Benchmark Scenario | Direct CLI (Cold / Seq) | Direct CLI (Warm / Seq) | `cli-orchestrator-mcp` (Async Parallel) | Lead Blocking (Dispatch) | Measured Speedup |
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | **OpenCode: 3-Task Fan-Out** | 12,063 ms | 5,762 ms | **2,013 ms** | **135 ms** | **5.99×** vs cold / **2.86×** vs warm seq |
 | **Cross-IDE: 2× OpenCode + 1× Antigravity** | — | 27,975 ms | **9,558 ms** | **25 ms** | **2.93× faster** (**1,119×** less Lead blocking) |
@@ -108,12 +108,12 @@ BENCH_MODEL=opencode/claude-fable-5-2 npm run bench
 | Tool | Description | Key Parameters |
 | :--- | :--- | :--- |
 | `worker_list_providers` | Auto-detects all 7 supported local AI CLIs and capabilities. | *(none)* |
-| `worker_list_models` | Lists available models for a provider (`opencode`, `antigravity`). | `provider?`, `filter?`, `refresh?` |
+| `worker_service_status` | Checks/starts a provider's background daemon (if applicable). | `provider`, `ensure_running?` |
+| `worker_list_models` | Lists available models for a provider (`opencode`, `antigravity`). | `provider`, `filter?`, `refresh?` |
 | `worker_start_task` | Starts an async worker task on **any** provider; returns `task_id` immediately. | `provider`, `prompt`, `model?`, `cwd?`, `session_id?`, `worktree?`, `auto_approve?`, `wait_seconds?` |
 | `worker_get_task` | Gets status, output, `session_id`, tokens, and tool events. | `task_id`, `wait_seconds?` (0–60s) |
 | `worker_list_tasks` | Lists all worker tasks in the current session. | `provider?`, `status?` |
 | `worker_cancel_task` | Cleanly terminates a running worker process tree. | `task_id` |
-| `opencode_service_status` | Checks/starts the OpenCode warm background daemon. | `ensure_running?` |
 
 ### Example: Dispatching Two Different IDEs in Parallel
 
@@ -150,8 +150,8 @@ BENCH_MODEL=opencode/claude-fable-5-2 npm run bench
 ## IDE Setup
 
 ```bash
-git clone https://github.com/cancakmk/opencode-workers-mcp.git
-cd opencode-workers-mcp
+git clone https://github.com/cancakmk/cli-orchestrator-mcp.git
+cd cli-orchestrator-mcp
 npm test
 # Optional live check against your installed CLIs:
 LIVE_TEST=1 npm test
@@ -162,9 +162,9 @@ Add to `mcp_config.json` (or `.cursor/mcp.json`):
 ```json
 {
   "mcpServers": {
-    "opencode-workers": {
+    "cli-orchestrator": {
       "command": "node",
-      "args": ["/absolute/path/to/opencode-workers-mcp/server/index.mjs"]
+      "args": ["/absolute/path/to/cli-orchestrator-mcp/server/index.mjs"]
     }
   }
 }
@@ -172,7 +172,7 @@ Add to `mcp_config.json` (or `.cursor/mcp.json`):
 
 ### Claude Code
 ```bash
-claude mcp add opencode-workers -- node /absolute/path/to/opencode-workers-mcp/server/index.mjs
+claude mcp add cli-orchestrator -- node /absolute/path/to/cli-orchestrator-mcp/server/index.mjs
 ```
 
 ### VS Code (GitHub Copilot MCP)
@@ -180,10 +180,10 @@ Add to `.vscode/mcp.json`:
 ```json
 {
   "servers": {
-    "opencode-workers": {
+    "cli-orchestrator": {
       "type": "stdio",
       "command": "node",
-      "args": ["/absolute/path/to/opencode-workers-mcp/server/index.mjs"]
+      "args": ["/absolute/path/to/cli-orchestrator-mcp/server/index.mjs"]
     }
   }
 }
@@ -193,7 +193,15 @@ Add to `.vscode/mcp.json`:
 
 ## Lead Orchestration Skill
 
-Copy [`skills/opencode-lead/SKILL.md`](skills/opencode-lead/SKILL.md) into your IDE's skills folder so your Lead agent automatically follows Hub-and-Spoke multi-CLI orchestration rules: provider discovery, model tiering, parallel `worktree` isolation, recursion prevention, and `session_id` iteration.
+Copy [`skills/cli-orchestrator-lead/SKILL.md`](skills/cli-orchestrator-lead/SKILL.md) into your IDE's skills folder so your Lead agent automatically follows Hub-and-Spoke multi-CLI orchestration rules: provider discovery, model tiering, parallel `worktree` isolation, recursion prevention, and `session_id` iteration.
+
+## Configuration & Environment Variables
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `CLI_ORCHESTRATOR_TASKS_DIR` | `~/.cli-orchestrator-mcp/tasks` | Directory where task JSON snapshots are persisted (falls back to `os.tmpdir()`). |
+| `OPENCODE_BIN`, `AGY_BIN`, `CLAUDE_BIN`, `GEMINI_BIN`, `CODEX_BIN`, `CURSOR_BIN`, `AIDER_BIN` | Auto-detected | Optional explicit binary path override per CLI provider. |
+| `BENCH_MODEL` | `opencode-go/deepseek-v4.1-flash` | Model used by `npm run bench` for OpenCode runs. |
 
 ## Security & Privacy
 

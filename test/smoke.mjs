@@ -49,41 +49,43 @@ try {
     capabilities: {},
     clientInfo: { name: "smoke-test", version: "2.0.0" },
   });
-  assert.equal(init.result.serverInfo.name, "opencode-workers-mcp");
+  assert.equal(init.result.serverInfo.name, "cli-orchestrator-mcp");
   assert.equal(init.result.serverInfo.version, "2.0.0");
-  console.log("PASS: initialize (v2.0.0)");
+  console.log("PASS: initialize (cli-orchestrator-mcp v2.0.0)");
 
   const toolsRes = await rpc("tools/list");
   const names = toolsRes.result.tools.map((t) => t.name);
   for (const expected of [
     "worker_list_providers",
+    "worker_service_status",
     "worker_list_models",
     "worker_start_task",
     "worker_get_task",
     "worker_list_tasks",
     "worker_cancel_task",
-    "opencode_service_status",
   ]) {
     assert.ok(names.includes(expected), `Missing tool: ${expected}`);
   }
-  console.log("PASS: tools/list (" + names.length + " tools)");
+  console.log("PASS: tools/list (" + names.length + " vendor-neutral tools)");
 
   const providers = parseToolText(await rpc("tools/call", { name: "worker_list_providers", arguments: {} }));
   assert.equal(providers.providers.length, 7);
   const installed = providers.providers.filter((p) => p.installed).map((p) => p.provider);
   console.log("PASS: worker_list_providers (7 adapters, installed:", installed.join(", ") || "none", ")");
 
-  // Backwards-compatible alias check
-  const listEmpty = parseToolText(await rpc("tools/call", { name: "opencode_list_tasks", arguments: {} }));
+  const listEmpty = parseToolText(await rpc("tools/call", { name: "worker_list_tasks", arguments: {} }));
   assert.equal(listEmpty.count, 0);
-  console.log("PASS: backwards-compatible opencode_list_tasks alias");
+  console.log("PASS: worker_list_tasks (empty)");
 
   if (process.env.LIVE_TEST === "1" && installed.includes("opencode")) {
     const svc = parseToolText(
-      await rpc("tools/call", { name: "opencode_service_status", arguments: { ensure_running: true } })
+      await rpc("tools/call", {
+        name: "worker_service_status",
+        arguments: { provider: "opencode", ensure_running: true },
+      })
     );
     assert.equal(svc.running, true);
-    console.log("PASS: opencode_service_status ->", svc.url);
+    console.log("PASS: worker_service_status (opencode) ->", svc.url);
 
     const models = parseToolText(
       await rpc("tools/call", { name: "worker_list_models", arguments: { provider: "opencode" } })

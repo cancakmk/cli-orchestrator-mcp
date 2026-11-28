@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * opencode-workers-mcp (v2.0.0 — Universal Multi-CLI Async Workers)
+ * cli-orchestrator-mcp (v2.0.0 — Universal Multi-CLI Async Orchestrator)
  * Zero-dependency Node.js ESM MCP server (JSON-RPC 2.0 over stdio)
  *
  * Lets ANY MCP-compatible AI IDE act as Lead and orchestrate multiple
@@ -18,15 +18,15 @@ import { getAdapter, listProviders } from "./adapters/index.mjs";
 import { execCmd } from "./adapters/utils.mjs";
 
 const SERVER_INFO = {
-  name: "opencode-workers-mcp",
+  name: "cli-orchestrator-mcp",
   version: "2.0.0",
 };
 
 function resolveTasksDir() {
   const candidates = [
-    process.env.OPENCODE_WORKERS_TASKS_DIR,
-    path.join(os.homedir(), ".opencode-workers-mcp", "tasks"),
-    path.join(os.tmpdir(), "opencode-workers-mcp-tasks"),
+    process.env.CLI_ORCHESTRATOR_TASKS_DIR,
+    path.join(os.homedir(), ".cli-orchestrator-mcp", "tasks"),
+    path.join(os.tmpdir(), "cli-orchestrator-mcp-tasks"),
   ].filter(Boolean);
 
   for (const dir of candidates) {
@@ -121,8 +121,11 @@ async function ensureGitWorktree(baseCwd, worktreeName) {
   return wtPath;
 }
 
-async function startTask(params, defaultProvider = "opencode") {
-  const provider = String(params.provider || defaultProvider).trim();
+async function startTask(params) {
+  const provider = String(params.provider || "").trim();
+  if (!provider) {
+    throw new Error("'provider' is required. Call worker_list_providers to see installed CLIs.");
+  }
   const adapter = getAdapter(provider);
 
   const prompt = String(params.prompt || "").trim();
@@ -130,7 +133,7 @@ async function startTask(params, defaultProvider = "opencode") {
 
   const model = params.model ? String(params.model).trim() : null;
   if (adapter.id === "opencode" && !model) {
-    throw new Error("'model' is required for opencode (e.g. 'opencode-go/deepseek-v4.1-flash').");
+    throw new Error("'model' is required for provider 'opencode' (e.g. 'opencode-go/deepseek-v4.1-flash').");
   }
 
   let cwd = params.cwd ? path.resolve(String(params.cwd)) : process.cwd();
@@ -324,16 +327,38 @@ const TOOLS = [
     inputSchema: { type: "object", properties: {} },
   },
   {
+    name: "worker_service_status",
+    description:
+      "Check or warm up the background daemon for a provider that uses one (e.g. 'opencode'). Providers without a daemon report ready-on-demand status.",
+    inputSchema: {
+      type: "object",
+      required: ["provider"],
+      properties: {
+        provider: {
+          type: "string",
+          enum: ["opencode", "antigravity", "claude-code", "gemini-cli", "codex", "cursor", "aider"],
+          description: "Target CLI provider ID.",
+        },
+        ensure_running: {
+          type: "boolean",
+          description: "Start the provider's background daemon if applicable and currently stopped.",
+          default: false,
+        },
+      },
+    },
+  },
+  {
     name: "worker_list_models",
     description:
       "List available models for a CLI provider that supports model discovery (e.g. 'opencode', 'antigravity').",
     inputSchema: {
       type: "object",
+      required: ["provider"],
       properties: {
         provider: {
           type: "string",
-          description: "Provider ID (default: 'opencode').",
-          default: "opencode",
+          enum: ["opencode", "antigravity", "claude-code", "gemini-cli", "codex", "cursor", "aider"],
+          description: "Provider ID.",
         },
         filter: {
           type: "string",
@@ -353,13 +378,12 @@ const TOOLS = [
       "Start an asynchronous worker task on ANY installed AI CLI (opencode, antigravity, claude-code, gemini-cli, codex, cursor, aider). Returns task_id immediately (~10ms) for parallel fan-out, with optional git worktree isolation and session continuation.",
     inputSchema: {
       type: "object",
-      required: ["prompt"],
+      required: ["provider", "prompt"],
       properties: {
         provider: {
           type: "string",
           enum: ["opencode", "antigravity", "claude-code", "gemini-cli", "codex", "cursor", "aider"],
-          description: "Target CLI worker provider (default: 'opencode').",
-          default: "opencode",
+          description: "Target CLI worker provider.",
         },
         prompt: {
           type: "string",
@@ -379,21 +403,12 @@ const TOOLS = [
         },
         worktree: {
           type: "string",
-          description: "Optional git worktree name to isolate parallel edits (native on opencode, git worktree managed automatically for all other CLIs).",
+          description: "Optional git worktree name to isolate parallel edits across workers.",
         },
         auto_approve: {
           type: "boolean",
           description: "Allow the worker to edit files / run commands without interactive prompts. Keep false for read-only analysis.",
           default: false,
-        },
-        archived: {
-          type: "boolean",
-          description: "Keep opencode sessions archived out of interactive lists (default true).",
-          default: true,
-        },
-        title: {
-          type: "string",
-          description: "Optional session title (opencode).",
         },
         wait_seconds: {
           type: "number",
@@ -442,17 +457,6 @@ const TOOLS = [
       },
     },
   },
-  {
-    name: "opencode_service_status",
-    description:
-      "Check whether the local OpenCode background service is running. Pass ensure_running=true to warm it up.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ensure_running: { type: "boolean", default: false },
-      },
-    },
-  },
 ];
 
 function send(msg) {
@@ -495,9 +499,23 @@ async function handleRequest(msg) {
         case "worker_list_providers":
           data = { providers: listProviders() };
           break;
-        case "worker_list_models":
-        case "opencode_list_models": {
-          const adapter = getAdapter(args.provider || "opencode");
+        case "worker_service_status": {
+          const adapter = getAdapter(args.provider);
+          if (typeof adapter.checkService === "function") {
+            data = { provider: adapter.id, ...(await adapter.checkService(Boolean(args.ensure_running))) };
+          } else {
+            const info = adapter.detect();
+            data = {
+              provider: adapter.id,
+              installed: info.installed,
+              daemon: false,
+              note: `${adapter.displayName} runs on-demand (no background daemon required).`,
+            };
+          }
+          break;
+        }
+        case "worker_list_models": {
+          const adapter = getAdapter(args.provider);
           if (typeof adapter.listModels !== "function") {
             data = {
               provider: adapter.id,
@@ -510,26 +528,17 @@ async function handleRequest(msg) {
           break;
         }
         case "worker_start_task":
-        case "opencode_start_task":
-          data = await startTask(args, "opencode");
+          data = await startTask(args);
           break;
         case "worker_get_task":
-        case "opencode_get_task":
           data = await getTask(args);
           break;
         case "worker_list_tasks":
-        case "opencode_list_tasks":
           data = listTasks(args);
           break;
         case "worker_cancel_task":
-        case "opencode_cancel_task":
           data = cancelTask(args);
           break;
-        case "opencode_service_status": {
-          const oc = getAdapter("opencode");
-          data = await oc.checkService(Boolean(args.ensure_running));
-          break;
-        }
         default:
           sendError(id, -32601, `Unknown tool: ${toolName}`);
           return;

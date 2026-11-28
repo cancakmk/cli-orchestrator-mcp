@@ -1,16 +1,16 @@
 {
-  "name": "opencode-workers-mcp",
+  "name": "cli-orchestrator-mcp",
   "version": "2.0.0",
   "description": "Zero-dependency, async task-based universal MCP server that lets ANY AI IDE lead and orchestrate multiple local CLI coding agents (OpenCode, Antigravity, Claude Code, Gemini CLI, Codex, Cursor, Aider) in parallel.",
   "type": "module",
   "license": "MIT",
-  "homepage": "https://github.com/cancakmk/opencode-workers-mcp#readme",
+  "homepage": "https://github.com/cancakmk/cli-orchestrator-mcp#readme",
   "repository": {
     "type": "git",
-    "url": "https://github.com/cancakmk/opencode-workers-mcp.git"
+    "url": "https://github.com/cancakmk/cli-orchestrator-mcp.git"
   },
   "bin": {
-    "opencode-workers-mcp": "./server/index.mjs"
+    "cli-orchestrator-mcp": "./server/index.mjs"
   },
   "files": [
     "server/",
@@ -29,14 +29,15 @@
   "keywords": [
     "mcp",
     "model-context-protocol",
-    "opencode",
+    "cli-orchestrator",
+    "multi-agent",
+    "async-tasks",
     "claude-code",
     "gemini-cli",
+    "opencode",
     "codex",
     "cursor",
     "antigravity",
-    "aider",
-    "multi-agent",
-    "async-tasks"
+    "aider"
   ]
 }

@@ -121,7 +121,7 @@ try {
   const ocBin = ocAdapter.detect().binary;
   const agyBin = agyAdapter.detect().binary;
 
-  await mcp.call("opencode_service_status", { ensure_running: true });
+  await mcp.call("worker_service_status", { provider: "opencode", ensure_running: true });
 
   // 2. Single-task latency (OpenCode + Antigravity)
   console.log("\n[1/4] Single-task latency...");
